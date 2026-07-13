@@ -1,26 +1,21 @@
-use core::future::Future;
 use core::net::{IpAddr, Ipv4Addr};
-use core::pin::Pin;
 
-use ironrdp_connector::{custom_err, ConnectorResult};
+use ironrdp_connector::sspi::{self, Error, ErrorKind};
+use ironrdp_connector::{ConnectorResult, custom_err, general_err};
 use reqwest::Client;
-use sspi::{Error, ErrorKind};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::{TcpStream, UdpSocket};
 use url::Url;
 
-use crate::AsyncNetworkClient;
+use crate::NetworkClient;
 
 pub struct ReqwestNetworkClient {
     client: Option<Client>,
 }
 
-impl AsyncNetworkClient for ReqwestNetworkClient {
-    fn send<'a>(
-        &'a mut self,
-        network_request: &'a sspi::generator::NetworkRequest,
-    ) -> Pin<Box<dyn Future<Output = ConnectorResult<Vec<u8>>> + 'a>> {
-        Box::pin(ReqwestNetworkClient::send_request(self, network_request))
+impl NetworkClient for ReqwestNetworkClient {
+    async fn send(&mut self, network_request: &sspi::generator::NetworkRequest) -> ConnectorResult<Vec<u8>> {
+        ReqwestNetworkClient::send_request(self, network_request).await
     }
 }
 
@@ -28,15 +23,7 @@ impl ReqwestNetworkClient {
     pub fn new() -> Self {
         Self { client: None }
     }
-}
 
-impl Default for ReqwestNetworkClient {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl ReqwestNetworkClient {
     pub async fn send_request<'a>(
         &'a mut self,
         request: &'a sspi::generator::NetworkRequest,
@@ -70,8 +57,14 @@ impl ReqwestNetworkClient {
             .map_err(|e| Error::new(ErrorKind::NoAuthenticatingAuthority, format!("{e:?}")))
             .map_err(|e| custom_err!("failed to send KDC request over TCP", e))?;
 
-        let mut buf = vec![0; len as usize + 4];
-        buf[0..4].copy_from_slice(&(len.to_be_bytes()));
+        let len = usize::try_from(len)
+            .map_err(|_| general_err!("invalid buffer length: out of range integral type conversion"))?;
+
+        let mut buf = vec![0; len + 4];
+        // Write the length prefix back as a big-endian u32 (matching the wire format).
+        // `len` was originally read as a `u32` so this conversion cannot fail.
+        let len_u32 = u32::try_from(len).map_err(|_| general_err!("KDC TCP response length overflows u32"))?;
+        buf[0..4].copy_from_slice(&len_u32.to_be_bytes());
 
         stream
             .read_exact(&mut buf[4..])
@@ -132,5 +125,11 @@ impl ReqwestNetworkClient {
         let body = Vec::from(body);
 
         Ok(body)
+    }
+}
+
+impl Default for ReqwestNetworkClient {
+    fn default() -> Self {
+        Self::new()
     }
 }

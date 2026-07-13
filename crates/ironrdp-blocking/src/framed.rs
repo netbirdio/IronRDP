@@ -46,7 +46,7 @@ where
     S: Read,
 {
     /// Accumulates at least `length` bytes and returns exactly `length` bytes, keeping the leftover in the internal buffer.
-    pub fn read_exact(&mut self, length: usize) -> io::Result<BytesMut> {
+    pub(crate) fn read_exact(&mut self, length: usize) -> io::Result<BytesMut> {
         loop {
             if self.buf.len() >= length {
                 return Ok(self.buf.split_to(length));

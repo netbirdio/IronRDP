@@ -1,10 +1,11 @@
 use bitflags::bitflags;
 use ironrdp_core::{
-    ensure_fixed_part_size, read_padding, write_padding, Decode, DecodeResult, Encode, EncodeResult, ReadCursor,
-    WriteCursor,
+    Decode, DecodeResult, Encode, EncodeResult, ReadCursor, WriteCursor, ensure_fixed_part_size, read_padding,
+    write_padding,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
 pub struct ScanCodePdu {
     pub flags: KeyboardFlags,
     pub key_code: u16,
@@ -40,7 +41,7 @@ impl<'de> Decode<'de> for ScanCodePdu {
     fn decode(src: &mut ReadCursor<'de>) -> DecodeResult<Self> {
         ensure_fixed_part_size!(in: src);
 
-        let flags = KeyboardFlags::from_bits_truncate(src.read_u16());
+        let flags = KeyboardFlags::from_bits_retain(src.read_u16());
         let key_code = src.read_u16();
         read_padding!(src, 2);
 
@@ -50,10 +51,13 @@ impl<'de> Decode<'de> for ScanCodePdu {
 
 bitflags! {
     #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+    #[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
     pub struct KeyboardFlags: u16 {
         const EXTENDED = 0x0100;
         const EXTENDED_1 = 0x0200;
         const DOWN = 0x4000;
         const RELEASE = 0x8000;
+
+        const _ = !0;
     }
 }

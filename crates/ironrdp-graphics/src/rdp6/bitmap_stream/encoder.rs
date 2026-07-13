@@ -1,7 +1,7 @@
-use ironrdp_core::{not_enough_bytes_err, EncodeError, WriteCursor};
+use ironrdp_core::{EncodeError, WriteCursor, not_enough_bytes_err};
 use ironrdp_pdu::bitmap::rdp6::{BitmapStreamHeader, ColorPlaneDefinition};
 
-use crate::rdp6::rle::{compress_8bpp_plane, RleEncodeError};
+use crate::rdp6::rle::{RleEncodeError, compress_8bpp_plane};
 
 #[derive(Debug)]
 pub enum BitmapEncodeError {
@@ -227,9 +227,7 @@ impl BitmapStreamEncoder {
 
         self.encode_channels_stream((r, g, b), dst, rle)
     }
-}
 
-impl BitmapStreamEncoder {
     pub fn encode_channels_stream_alpha<R, G, B, A>(
         &mut self,
         (r, g, b, a): (R, G, B, A),

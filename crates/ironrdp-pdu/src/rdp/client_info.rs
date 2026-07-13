@@ -1,17 +1,15 @@
 use core::fmt;
-use std::io;
 
 use bitflags::bitflags;
 use ironrdp_core::{
-    ensure_fixed_part_size, ensure_size, invalid_field_err, write_padding, Decode, DecodeResult, Encode, EncodeResult,
-    ReadCursor, WriteCursor,
+    Decode, DecodeResult, Encode, EncodeResult, ReadCursor, WriteCursor, cast_length, ensure_fixed_part_size,
+    ensure_size, invalid_field_err, write_padding,
 };
-use num_derive::{FromPrimitive, ToPrimitive};
-use num_traits::{FromPrimitive as _, ToPrimitive as _};
-use thiserror::Error;
+use num_derive::FromPrimitive;
+use num_traits::FromPrimitive as _;
 
+use crate::utils;
 use crate::utils::CharacterSet;
-use crate::{utils, PduError};
 
 const RECONNECT_COOKIE_LEN: usize = 28;
 const TIMEZONE_INFO_NAME_LEN: usize = 64;
@@ -37,6 +35,7 @@ const BIAS_SIZE: usize = 4;
 ///
 /// [2.2.1.11.1.1]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpbcgr/732394f5-e2b5-4ac5-8a0a-35345386b0d1
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
 pub struct ClientInfo {
     pub credentials: Credentials,
     pub code_page: u32,
@@ -71,15 +70,30 @@ impl Encode for ClientInfo {
 
         dst.write_u32(self.code_page);
 
-        let flags_with_compression_type = self.flags.bits() | (self.compression_type.to_u32().unwrap() << 9);
+        let flags_with_compression_type = self.flags.bits() | (u32::from(self.compression_type.as_u8()) << 9);
         dst.write_u32(flags_with_compression_type);
 
         let domain = self.credentials.domain.clone().unwrap_or_default();
-        dst.write_u16(string_len(domain.as_str(), character_set));
-        dst.write_u16(string_len(self.credentials.username.as_str(), character_set));
-        dst.write_u16(string_len(self.credentials.password.as_str(), character_set));
-        dst.write_u16(string_len(self.alternate_shell.as_str(), character_set));
-        dst.write_u16(string_len(self.work_dir.as_str(), character_set));
+        dst.write_u16(cast_length!(
+            "domain length",
+            string_len(domain.as_str(), character_set)
+        )?);
+        dst.write_u16(cast_length!(
+            "username length",
+            string_len(self.credentials.username.as_str(), character_set)
+        )?);
+        dst.write_u16(cast_length!(
+            "password length",
+            string_len(self.credentials.password.as_str(), character_set)
+        )?);
+        dst.write_u16(cast_length!(
+            "alternate shell length",
+            string_len(self.alternate_shell.as_str(), character_set)
+        )?);
+        dst.write_u16(cast_length!(
+            "work dir length",
+            string_len(self.work_dir.as_str(), character_set)
+        )?);
 
         utils::write_string_to_cursor(dst, domain.as_str(), character_set, true)?;
         utils::write_string_to_cursor(dst, self.credentials.username.as_str(), character_set, true)?;
@@ -111,12 +125,12 @@ impl Encode for ClientInfo {
             + PASSWORD_LENGTH_SIZE
             + ALTERNATE_SHELL_LENGTH_SIZE
             + WORK_DIR_LENGTH_SIZE
-            + (string_len(domain.as_str(), character_set)
+            + string_len(domain.as_str(), character_set)
                 + string_len(self.credentials.username.as_str(), character_set)
                 + string_len(self.credentials.password.as_str(), character_set)
                 + string_len(self.alternate_shell.as_str(), character_set)
-                + string_len(self.work_dir.as_str(), character_set)) as usize
-            + character_set.to_usize().unwrap() * 5 // null terminator
+                + string_len(self.work_dir.as_str(), character_set)
+            + usize::from(character_set.as_u16()) * 5 // null terminator
             + self.extra_info.size(character_set)
     }
 }
@@ -130,9 +144,8 @@ impl<'de> Decode<'de> for ClientInfo {
 
         let flags = ClientInfoFlags::from_bits(flags_with_compression_type & !COMPRESSION_TYPE_MASK)
             .ok_or_else(|| invalid_field_err!("flags", "invalid ClientInfoFlags"))?;
-        let compression_type =
-            CompressionType::from_u8(((flags_with_compression_type & COMPRESSION_TYPE_MASK) >> 9) as u8)
-                .ok_or_else(|| invalid_field_err!("flags", "invalid CompressionType"))?;
+        let compression_type = CompressionType::from_u32((flags_with_compression_type & COMPRESSION_TYPE_MASK) >> 9)
+            .ok_or_else(|| invalid_field_err!("flags", "invalid CompressionType"))?;
 
         let character_set = if flags.contains(ClientInfoFlags::UNICODE) {
             CharacterSet::Unicode
@@ -141,12 +154,12 @@ impl<'de> Decode<'de> for ClientInfo {
         };
 
         // Sizes exclude the length of the mandatory null terminator
-        let nt = character_set.to_usize().unwrap();
-        let domain_size = src.read_u16() as usize + nt;
-        let user_name_size = src.read_u16() as usize + nt;
-        let password_size = src.read_u16() as usize + nt;
-        let alternate_shell_size = src.read_u16() as usize + nt;
-        let work_dir_size = src.read_u16() as usize + nt;
+        let nt = usize::from(character_set.as_u16());
+        let domain_size = usize::from(src.read_u16()) + nt;
+        let user_name_size = usize::from(src.read_u16()) + nt;
+        let password_size = usize::from(src.read_u16()) + nt;
+        let alternate_shell_size = usize::from(src.read_u16()) + nt;
+        let work_dir_size = usize::from(src.read_u16()) + nt;
         ensure_size!(in: src, size: domain_size + user_name_size + password_size + alternate_shell_size + work_dir_size);
 
         let domain = utils::decode_string(src.read_slice(domain_size), character_set, true)?;
@@ -178,6 +191,7 @@ impl<'de> Decode<'de> for ClientInfo {
 }
 
 #[derive(Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
 pub struct Credentials {
     pub username: String,
     pub password: String,
@@ -195,6 +209,7 @@ impl fmt::Debug for Credentials {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
 pub struct ExtendedClientInfo {
     pub address_family: AddressFamily,
     pub address: String,
@@ -211,12 +226,12 @@ impl ExtendedClientInfo {
         let address_family = AddressFamily::from_u16(src.read_u16());
 
         // This size includes the length of the mandatory null terminator.
-        let address_size = src.read_u16() as usize;
+        let address_size = usize::from(src.read_u16());
         ensure_size!(in: src, size: address_size + CLIENT_DIR_LENGTH_SIZE);
 
         let address = utils::decode_string(src.read_slice(address_size), character_set, false)?;
         // This size includes the length of the mandatory null terminator.
-        let dir_size = src.read_u16() as usize;
+        let dir_size = usize::from(src.read_u16());
         ensure_size!(in: src, size: dir_size);
 
         let dir = utils::decode_string(src.read_slice(dir_size), character_set, false)?;
@@ -234,11 +249,14 @@ impl ExtendedClientInfo {
     fn encode(&self, dst: &mut WriteCursor<'_>, character_set: CharacterSet) -> EncodeResult<()> {
         ensure_size!(in: dst, size: self.size(character_set));
 
+        let address_string_len: u16 = cast_length!("address length", string_len(self.address.as_str(), character_set))?;
+        let dir_string_len: u16 = cast_length!("dir length", string_len(self.dir.as_str(), character_set))?;
+
         dst.write_u16(self.address_family.as_u16());
         // // + size of null terminator, which will write in the write_string function
-        dst.write_u16(string_len(self.address.as_str(), character_set) + character_set.to_u16().unwrap());
+        dst.write_u16(address_string_len + character_set.as_u16());
         utils::write_string_to_cursor(dst, self.address.as_str(), character_set, true)?;
-        dst.write_u16(string_len(self.dir.as_str(), character_set) + character_set.to_u16().unwrap());
+        dst.write_u16(dir_string_len + character_set.as_u16());
         utils::write_string_to_cursor(dst, self.dir.as_str(), character_set, true)?;
         self.optional_data.encode(dst)?;
 
@@ -248,16 +266,17 @@ impl ExtendedClientInfo {
     fn size(&self, character_set: CharacterSet) -> usize {
         CLIENT_ADDRESS_FAMILY_SIZE
             + CLIENT_ADDRESS_LENGTH_SIZE
-            + string_len(self.address.as_str(), character_set) as usize
-            + character_set.to_usize().unwrap() // null terminator
+            + string_len(self.address.as_str(), character_set)
+            + usize::from(character_set.as_u16()) // null terminator
         + CLIENT_DIR_LENGTH_SIZE
-        + string_len(self.dir.as_str(), character_set) as usize
-            + character_set.to_usize().unwrap() // null terminator
+        + string_len(self.dir.as_str(), character_set)
+            + usize::from(character_set.as_u16()) // null terminator
         + self.optional_data.size()
     }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
 pub struct ExtendedClientOptionalInfo {
     timezone: Option<TimezoneInfo>,
     session_id: Option<u32>,
@@ -270,8 +289,8 @@ impl ExtendedClientOptionalInfo {
     const NAME: &'static str = "ExtendedClientOptionalInfo";
 
     /// Creates a new builder for [`ExtendedClientOptionalInfo`].
-    pub fn builder(
-    ) -> builder::ExtendedClientOptionalInfoBuilder<builder::ExtendedClientOptionalInfoBuilderStateSetTimeZone> {
+    pub fn builder()
+    -> builder::ExtendedClientOptionalInfoBuilder<builder::ExtendedClientOptionalInfoBuilderStateSetTimeZone> {
         builder::ExtendedClientOptionalInfoBuilder::<builder::ExtendedClientOptionalInfoBuilderStateSetTimeZone>::default()
     }
 
@@ -306,7 +325,7 @@ impl Encode for ExtendedClientOptionalInfo {
             dst.write_u32(performance_flags.bits());
         }
         if let Some(reconnect_cookie) = self.reconnect_cookie {
-            dst.write_u16(RECONNECT_COOKIE_LEN as u16);
+            dst.write_u16(u16::try_from(RECONNECT_COOKIE_LEN).expect("RECONNECT_COOKIE_LEN fit into u16"));
             dst.write_array(reconnect_cookie);
         }
 
@@ -363,7 +382,9 @@ impl<'de> Decode<'de> for ExtendedClientOptionalInfo {
             return Ok(optional_data);
         }
         let reconnect_cookie_size = src.read_u16();
-        if reconnect_cookie_size != RECONNECT_COOKIE_LEN as u16 && reconnect_cookie_size != 0 {
+        if reconnect_cookie_size != u16::try_from(RECONNECT_COOKIE_LEN).expect("RECONNECT_COOKIE_LEN fit into u16")
+            && reconnect_cookie_size != 0
+        {
             return Err(invalid_field_err!("cbAutoReconnectCookie", "invalid cookie size"));
         }
         if reconnect_cookie_size != 0 {
@@ -389,6 +410,7 @@ impl<'de> Decode<'de> for ExtendedClientOptionalInfo {
 ///
 /// [2.2.1.11.1.1.1.1]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpbcgr/526ed635-d7a9-4d3c-bbe1-4e3fb17585f4
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
 pub struct TimezoneInfo {
     pub bias: i32,
     pub standard_name: String,
@@ -483,6 +505,7 @@ impl Default for TimezoneInfo {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
 pub struct SystemTime {
     pub month: Month,
     pub day_of_week: DayOfWeek,
@@ -500,6 +523,7 @@ impl SystemTime {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
 pub struct OptionalSystemTime(pub Option<SystemTime>);
 
 impl Encode for OptionalSystemTime {
@@ -508,9 +532,9 @@ impl Encode for OptionalSystemTime {
 
         dst.write_u16(0); // year
         if let Some(st) = &self.0 {
-            dst.write_u16(st.month.to_u16().unwrap());
-            dst.write_u16(st.day_of_week.to_u16().unwrap());
-            dst.write_u16(st.day.to_u16().unwrap());
+            dst.write_u16(st.month.as_u16());
+            dst.write_u16(st.day_of_week.as_u16());
+            dst.write_u16(st.day.as_u16());
             dst.write_u16(st.hour);
             dst.write_u16(st.minute);
             dst.write_u16(st.second);
@@ -564,7 +588,8 @@ impl<'de> Decode<'de> for OptionalSystemTime {
 }
 
 #[repr(u16)]
-#[derive(Debug, Copy, Clone, PartialEq, Eq, FromPrimitive, ToPrimitive)]
+#[derive(Debug, Copy, Clone, PartialEq, Eq, FromPrimitive)]
+#[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
 pub enum Month {
     January = 1,
     February = 2,
@@ -580,8 +605,19 @@ pub enum Month {
     December = 12,
 }
 
+impl Month {
+    #[expect(
+        clippy::as_conversions,
+        reason = "guarantees discriminant layout, and as is the only way to cast enum -> primitive"
+    )]
+    fn as_u16(self) -> u16 {
+        self as u16
+    }
+}
+
 #[repr(u16)]
-#[derive(Debug, Copy, Clone, PartialEq, Eq, FromPrimitive, ToPrimitive)]
+#[derive(Debug, Copy, Clone, PartialEq, Eq, FromPrimitive)]
+#[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
 pub enum DayOfWeek {
     Sunday = 0,
     Monday = 1,
@@ -592,8 +628,19 @@ pub enum DayOfWeek {
     Saturday = 6,
 }
 
+impl DayOfWeek {
+    #[expect(
+        clippy::as_conversions,
+        reason = "guarantees discriminant layout, and as is the only way to cast enum -> primitive"
+    )]
+    fn as_u16(self) -> u16 {
+        self as u16
+    }
+}
+
 #[repr(u16)]
-#[derive(Debug, Copy, Clone, PartialEq, Eq, FromPrimitive, ToPrimitive)]
+#[derive(Debug, Copy, Clone, PartialEq, Eq, FromPrimitive)]
+#[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
 pub enum DayOfWeekOccurrence {
     First = 1,
     Second = 2,
@@ -602,8 +649,19 @@ pub enum DayOfWeekOccurrence {
     Last = 5,
 }
 
+impl DayOfWeekOccurrence {
+    #[expect(
+        clippy::as_conversions,
+        reason = "guarantees discriminant layout, and as is the only way to cast enum -> primitive"
+    )]
+    fn as_u16(self) -> u16 {
+        self as u16
+    }
+}
+
 bitflags! {
     #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+    #[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
     pub struct PerformanceFlags: u32 {
         const DISABLE_WALLPAPER = 0x0000_0001;
         const DISABLE_FULLWINDOWDRAG = 0x0000_0002;
@@ -626,14 +684,13 @@ impl Default for PerformanceFlags {
 
 #[repr(transparent)]
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
 pub struct AddressFamily(u16);
 
 impl AddressFamily {
     pub const INET: Self = Self(0x0002);
     pub const INET_6: Self = Self(0x0017);
-}
 
-impl AddressFamily {
     pub fn from_u16(val: u16) -> Self {
         Self(val)
     }
@@ -645,6 +702,7 @@ impl AddressFamily {
 
 bitflags! {
     #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+    #[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
     pub struct ClientInfoFlags: u32 {
         /// INFO_MOUSE
         const MOUSE = 0x0000_0001;
@@ -691,7 +749,9 @@ bitflags! {
     }
 }
 
-#[derive(Debug, Copy, Clone, PartialEq, Eq, FromPrimitive, ToPrimitive)]
+#[repr(u8)]
+#[derive(Debug, Copy, Clone, PartialEq, Eq, FromPrimitive)]
+#[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
 pub enum CompressionType {
     K8 = 0,
     K64 = 1,
@@ -699,41 +759,28 @@ pub enum CompressionType {
     Rdp61 = 3,
 }
 
-#[derive(Debug, Error)]
-pub enum ClientInfoError {
-    #[error("IO error")]
-    IOError(#[from] io::Error),
-    #[error("UTF-8 error")]
-    Utf8Error(#[from] std::string::FromUtf8Error),
-    #[error("invalid address family field")]
-    InvalidAddressFamily,
-    #[error("invalid flags field")]
-    InvalidClientInfoFlags,
-    #[error("invalid performance flags field")]
-    InvalidPerformanceFlags,
-    #[error("invalid reconnect cookie field")]
-    InvalidReconnectCookie,
-    #[error("PDU error: {0}")]
-    Pdu(PduError),
-}
-
-impl From<PduError> for ClientInfoError {
-    fn from(e: PduError) -> Self {
-        Self::Pdu(e)
+impl CompressionType {
+    #[expect(
+        clippy::as_conversions,
+        reason = "guarantees discriminant layout, and as is the only way to cast enum -> primitive"
+    )]
+    pub fn as_u8(self) -> u8 {
+        self as u8
     }
 }
 
-fn string_len(value: &str, character_set: CharacterSet) -> u16 {
+fn string_len(value: &str, character_set: CharacterSet) -> usize {
     match character_set {
-        CharacterSet::Ansi => u16::try_from(value.len()).unwrap(),
-        CharacterSet::Unicode => u16::try_from(value.encode_utf16().count() * 2).unwrap(),
+        CharacterSet::Ansi => value.len(),
+        // TODO: Use UTF-16 helper.
+        CharacterSet::Unicode => value.encode_utf16().count() * 2,
     }
 }
 
 pub mod builder {
     use core::marker::PhantomData;
 
-    use super::{ExtendedClientOptionalInfo, PerformanceFlags, TimezoneInfo, RECONNECT_COOKIE_LEN};
+    use super::{ExtendedClientOptionalInfo, PerformanceFlags, RECONNECT_COOKIE_LEN, TimezoneInfo};
 
     pub struct ExtendedClientOptionalInfoBuilderStateSetTimeZone;
     pub struct ExtendedClientOptionalInfoBuilderStateSetSessionId;

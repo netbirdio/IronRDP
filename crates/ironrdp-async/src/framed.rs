@@ -10,7 +10,7 @@ use tracing::{debug, trace};
 // https://github.com/rust-lang/rust/issues/91611
 
 pub trait FramedRead {
-    type ReadFut<'read>: core::future::Future<Output = io::Result<usize>> + 'read
+    type ReadFut<'read>: Future<Output = io::Result<usize>> + 'read
     where
         Self: 'read;
 
@@ -25,7 +25,7 @@ pub trait FramedRead {
 }
 
 pub trait FramedWrite {
-    type WriteAllFut<'write>: core::future::Future<Output = io::Result<()>> + 'write
+    type WriteAllFut<'write>: Future<Output = io::Result<()>> + 'write
     where
         Self: 'write;
 
@@ -110,7 +110,7 @@ where
     /// `tokio::select!` statement and some other branch
     /// completes first, then it is safe to drop the future and re-create it later.
     /// Data may have been read, but it will be stored in the internal buffer.
-    pub async fn read_exact(&mut self, length: usize) -> io::Result<BytesMut> {
+    pub(crate) async fn read_exact(&mut self, length: usize) -> io::Result<BytesMut> {
         loop {
             if self.buf.len() >= length {
                 return Ok(self.buf.split_to(length));

@@ -1,13 +1,15 @@
 use core::fmt;
 use core::num::NonZeroU16;
 
-use anyhow::{Context as _, Result};
+use anyhow::{Context as _, Result, anyhow};
 use ironrdp_acceptor::DesktopSize;
-use ironrdp_graphics::diff::{find_different_rects_sub, Rect};
+use ironrdp_graphics::diff::{Rect, find_different_rects_sub};
 use ironrdp_pdu::encode_vec;
 use ironrdp_pdu::fast_path::UpdateCode;
 use ironrdp_pdu::geometry::ExclusiveRectangle;
-use ironrdp_pdu::pointer::{ColorPointerAttribute, Point16, PointerAttribute, PointerPositionAttribute};
+use ironrdp_pdu::pointer::{
+    CachedPointerAttribute, ColorPointerAttribute, Point16, PointerAttribute, PointerPositionAttribute,
+};
 use ironrdp_pdu::rdp::capability_sets::{CmdFlags, EntropyBits};
 use ironrdp_pdu::surface_commands::{ExtendedBitmapDataPdu, SurfaceBitsPdu, SurfaceCommand};
 use tracing::{debug, warn};
@@ -23,11 +25,22 @@ mod fast_path;
 pub(crate) mod rfx;
 
 pub(crate) use fast_path::*;
+use ironrdp_graphics::rdp6::BitmapEncodeError;
 
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
 #[repr(u8)]
 enum CodecId {
     None = 0x0,
+}
+
+impl CodecId {
+    #[expect(
+        clippy::as_conversions,
+        reason = "guarantees discriminant layout, and as is the only way to cast enum -> primitive"
+    )]
+    fn as_u8(self) -> u8 {
+        self as u8
+    }
 }
 
 #[cfg_attr(feature = "__bench", visibility::make(pub))]
@@ -38,6 +51,9 @@ pub(crate) struct UpdateEncoderCodecs {
     qoi: Option<u8>,
     #[cfg(feature = "qoiz")]
     qoiz: Option<u8>,
+    /// `(codec_id, color_loss_level)` from the negotiated NsCodec capability.
+    #[cfg(feature = "nscodec")]
+    nscodec: Option<(u8, u8)>,
 }
 
 impl UpdateEncoderCodecs {
@@ -49,6 +65,8 @@ impl UpdateEncoderCodecs {
             qoi: None,
             #[cfg(feature = "qoiz")]
             qoiz: None,
+            #[cfg(feature = "nscodec")]
+            nscodec: None,
         }
     }
 
@@ -68,6 +86,14 @@ impl UpdateEncoderCodecs {
     pub(crate) fn set_qoiz(&mut self, qoiz: Option<u8>) {
         self.qoiz = qoiz
     }
+
+    /// Record the negotiated NsCodec codec id and color-loss level so the
+    /// encoder selection path can build an `NsCodecHandler` for this session.
+    #[cfg(feature = "nscodec")]
+    #[cfg_attr(feature = "__bench", visibility::make(pub))]
+    pub(crate) fn set_nscodec(&mut self, nscodec: Option<(u8, u8)>) {
+        self.nscodec = nscodec
+    }
 }
 
 impl Default for UpdateEncoderCodecs {
@@ -81,6 +107,10 @@ pub(crate) struct UpdateEncoder {
     desktop_size: DesktopSize,
     framebuffer: Option<Framebuffer>,
     bitmap_updater: Option<BitmapUpdater>,
+    /// Negotiated MultifragmentUpdate reassembly buffer size. Used to split
+    /// oversized bitmaps into strips that fit within the limit when sent as
+    /// uncompressed surface commands.
+    max_request_size: usize,
 }
 
 impl fmt::Debug for UpdateEncoder {
@@ -93,33 +123,47 @@ impl fmt::Debug for UpdateEncoder {
 
 impl UpdateEncoder {
     #[cfg_attr(feature = "__bench", visibility::make(pub))]
-    pub(crate) fn new(desktop_size: DesktopSize, surface_flags: CmdFlags, codecs: UpdateEncoderCodecs) -> Self {
+    pub(crate) fn new(
+        desktop_size: DesktopSize,
+        surface_flags: CmdFlags,
+        codecs: UpdateEncoderCodecs,
+        max_request_size: u32,
+    ) -> Result<Self> {
         let bitmap_updater = if surface_flags.contains(CmdFlags::SET_SURFACE_BITS) {
-            let mut bitmap = BitmapUpdater::None(NoneHandler);
-
-            if let Some((algo, id)) = codecs.remotefx {
-                bitmap = BitmapUpdater::RemoteFx(RemoteFxHandler::new(algo, id, desktop_size));
+            match codecs {
+                #[cfg(feature = "qoiz")]
+                UpdateEncoderCodecs { qoiz: Some(id), .. } => {
+                    BitmapUpdater::Qoiz(QoizHandler::new(id).context("failed to initialize qoiz handler")?)
+                }
+                #[cfg(feature = "qoi")]
+                UpdateEncoderCodecs { qoi: Some(id), .. } => BitmapUpdater::Qoi(QoiHandler::new(id)),
+                UpdateEncoderCodecs {
+                    remotefx: Some((algo, id)),
+                    ..
+                } => BitmapUpdater::RemoteFx(RemoteFxHandler::new(algo, id, desktop_size)),
+                // NSCodec is the lowest-priority codec because it predates
+                // RemoteFX and produces larger output. It's relevant mainly
+                // for clients (notably macOS Microsoft Remote Desktop /
+                // Windows App) whose legacy bitmap-codec list advertises
+                // only NSCodec — those clients would otherwise fall through
+                // to raw/RLE BitmapUpdate at much higher bandwidth.
+                #[cfg(feature = "nscodec")]
+                UpdateEncoderCodecs {
+                    nscodec: Some((id, cll)),
+                    ..
+                } => BitmapUpdater::NsCodec(NsCodecHandler::new(id, cll)),
+                _ => BitmapUpdater::None(NoneHandler),
             }
-
-            #[cfg(feature = "qoi")]
-            if let Some(id) = codecs.qoi {
-                bitmap = BitmapUpdater::Qoi(QoiHandler::new(id));
-            }
-            #[cfg(feature = "qoiz")]
-            if let Some(id) = codecs.qoiz {
-                bitmap = BitmapUpdater::Qoiz(QoizHandler::new(id));
-            }
-
-            bitmap
         } else {
             BitmapUpdater::Bitmap(BitmapHandler::new())
         };
 
-        Self {
+        Ok(Self {
             desktop_size,
             framebuffer: None,
             bitmap_updater: Some(bitmap_updater),
-        }
+            max_request_size: usize::try_from(max_request_size).context("max_request_size")?,
+        })
     }
 
     #[cfg_attr(feature = "__bench", visibility::make(pub))]
@@ -146,7 +190,7 @@ impl UpdateEncoder {
             y: ptr.hot_y,
         };
         let color_pointer = ColorPointerAttribute {
-            cache_index: 0,
+            cache_index: ptr.cache_index,
             hot_spot,
             width: ptr.width,
             height: ptr.height,
@@ -166,7 +210,7 @@ impl UpdateEncoder {
             y: ptr.hot_y,
         };
         let ptr = ColorPointerAttribute {
-            cache_index: 0,
+            cache_index: ptr.cache_index,
             hot_spot,
             width: ptr.width,
             height: ptr.height,
@@ -174,6 +218,11 @@ impl UpdateEncoder {
             and_mask: &ptr.and_mask,
         };
         Ok(UpdateFragmenter::new(UpdateCode::ColorPointer, encode_vec(&ptr)?))
+    }
+
+    fn cached_pointer(cache_index: u16) -> Result<UpdateFragmenter> {
+        let ptr = CachedPointerAttribute { cache_index };
+        Ok(UpdateFragmenter::new(UpdateCode::CachedPointer, encode_vec(&ptr)?))
     }
 
     fn default_pointer() -> Result<UpdateFragmenter> {
@@ -192,7 +241,7 @@ impl UpdateEncoder {
         // TODO: we may want to make it optional for servers that already provide damaged regions
         const USE_DIFFS: bool = true;
 
-        if let Some(Framebuffer {
+        let diffs = if let Some(Framebuffer {
             data,
             stride,
             width,
@@ -219,7 +268,51 @@ impl UpdateEncoder {
                 width: bitmap.width.get().into(),
                 height: bitmap.height.get().into(),
             }]
+        };
+
+        // Subdivide diff rects whose uncompressed size would exceed the
+        // MultifragmentUpdate reassembly buffer.
+        let mut tiled = Vec::with_capacity(diffs.len());
+        for rect in diffs {
+            if rect.width * rect.height * 4 <= self.max_request_size {
+                tiled.push(rect);
+            } else {
+                let rects = self.split_diff(rect);
+                tiled.extend(rects);
+            }
         }
+        tiled
+    }
+
+    /// Split a rect into tiles that fit within `max_request_size`.
+    /// Splits by height first, then by width within each horizontal strip.
+    fn split_diff(&self, rect: Rect) -> Vec<Rect> {
+        let mut rects = Vec::new();
+
+        let max_height = (self.max_request_size / (rect.width * 4)).max(1);
+        let mut y = rect.y;
+        let y_end = rect.y + rect.height;
+        while y < y_end {
+            let h = (y_end - y).min(max_height);
+            // Width splitting is unlikely in practice (would require
+            // max_request_size < ~256 KB), but ensures correctness.
+            let max_width = (self.max_request_size / (h * 4)).max(1);
+            let mut x = rect.x;
+            let x_end = rect.x + rect.width;
+            while x < x_end {
+                let w = (x_end - x).min(max_width);
+                rects.push(Rect {
+                    x,
+                    y,
+                    width: w,
+                    height: h,
+                });
+                x += max_width;
+            }
+            y += max_height;
+        }
+
+        rects
     }
 
     fn bitmap_update_framebuffer(&mut self, bitmap: BitmapUpdate, diffs: &[Rect]) {
@@ -246,8 +339,7 @@ impl UpdateEncoder {
             let result = time_warn!("Encoding bitmap", 10, updater.handle(&bitmap));
             (result, updater)
         })
-        .await
-        .unwrap();
+        .await?;
 
         self.bitmap_updater = Some(updater);
 
@@ -283,6 +375,15 @@ impl EncoderIter<'_> {
             let res = match state {
                 State::Start(update) => match update {
                     DisplayUpdate::Bitmap(bitmap) => {
+                        let ds = encoder.desktop_size;
+                        if bitmap.x + bitmap.width.get() > ds.width || bitmap.y + bitmap.height.get() > ds.height {
+                            debug!(
+                                "Dropping bitmap update that exceeds desktop size: \
+                                 bitmap ({}, {}) {}x{} vs desktop {}x{}",
+                                bitmap.x, bitmap.y, bitmap.width, bitmap.height, ds.width, ds.height,
+                            );
+                            continue;
+                        }
                         let diffs = encoder.bitmap_diffs(&bitmap);
                         self.state = State::BitmapDiffs { diffs, bitmap, pos: 0 };
                         continue;
@@ -292,6 +393,7 @@ impl EncoderIter<'_> {
                     DisplayUpdate::ColorPointer(ptr) => UpdateEncoder::color_pointer(ptr),
                     DisplayUpdate::HidePointer => UpdateEncoder::hide_pointer(),
                     DisplayUpdate::DefaultPointer => UpdateEncoder::default_pointer(),
+                    DisplayUpdate::CachedPointer(idx) => UpdateEncoder::cached_pointer(idx),
                     DisplayUpdate::Resize(_) => return None,
                 },
                 State::BitmapDiffs { diffs, bitmap, pos } => {
@@ -301,12 +403,31 @@ impl EncoderIter<'_> {
                         return None;
                     };
                     let Rect { x, y, width, height } = *rect;
-                    let Some(sub) = bitmap.sub(
-                        u16::try_from(x).unwrap(),
-                        u16::try_from(y).unwrap(),
-                        NonZeroU16::new(u16::try_from(width).unwrap()).unwrap(),
-                        NonZeroU16::new(u16::try_from(height).unwrap()).unwrap(),
-                    ) else {
+
+                    let x = match u16::try_from(x) {
+                        Ok(x) => x,
+                        Err(_) => return Some(Err(anyhow!("invalid `x`: out of range integral conversion"))),
+                    };
+                    let y = match u16::try_from(y) {
+                        Ok(y) => y,
+                        Err(_) => return Some(Err(anyhow!("invalid `y`: out of range integral conversion"))),
+                    };
+                    let width = match u16::try_from(width) {
+                        Ok(width) => match NonZeroU16::new(width) {
+                            Some(width) => width,
+                            None => return Some(Err(anyhow!("rectangle width cannot be zero"))),
+                        },
+                        Err(_) => return Some(Err(anyhow!("invalid `width`: out of range integral conversion"))),
+                    };
+                    let height = match u16::try_from(height) {
+                        Ok(height) => match NonZeroU16::new(height) {
+                            Some(height) => height,
+                            None => return Some(Err(anyhow!("rectangle height cannot be zero"))),
+                        },
+                        Err(_) => return Some(Err(anyhow!("invalid `height`: out of range integral conversion"))),
+                    };
+
+                    let Some(sub) = bitmap.sub(x, y, width, height) else {
                         warn!("Failed to extract bitmap subregion");
                         return None;
                     };
@@ -334,6 +455,8 @@ enum BitmapUpdater {
     Qoi(QoiHandler),
     #[cfg(feature = "qoiz")]
     Qoiz(QoizHandler),
+    #[cfg(feature = "nscodec")]
+    NsCodec(NsCodecHandler),
 }
 
 impl BitmapUpdater {
@@ -346,6 +469,8 @@ impl BitmapUpdater {
             Self::Qoi(up) => up.handle(bitmap),
             #[cfg(feature = "qoiz")]
             Self::Qoiz(up) => up.handle(bitmap),
+            #[cfg(feature = "nscodec")]
+            Self::NsCodec(up) => up.handle(bitmap),
         }
     }
 
@@ -370,7 +495,7 @@ impl BitmapUpdateHandler for NoneHandler {
         for row in bitmap.data.chunks(bitmap.stride.get()).rev() {
             data.extend_from_slice(&row[..stride]);
         }
-        set_surface(bitmap, CodecId::None as u8, &data)
+        set_surface(bitmap, CodecId::None.as_u8(), &data)
     }
 }
 
@@ -398,13 +523,15 @@ impl BitmapUpdateHandler for BitmapHandler {
         let mut buffer = vec![0; bitmap.data.len() * 2]; // TODO: estimate bitmap encoded size
         let len = loop {
             match self.bitmap.encode(bitmap, buffer.as_mut_slice()) {
-                Err(e) => match e.kind() {
-                    ironrdp_core::EncodeErrorKind::NotEnoughBytes { .. } => {
-                        buffer.resize(buffer.len() * 2, 0);
-                        debug!("encoder buffer resized to: {}", buffer.len() * 2);
-                    }
-
-                    _ => Err(e).context("bitmap encode error")?,
+                Err(err) => match err {
+                    BitmapEncodeError::Encode(e) => match e.kind() {
+                        ironrdp_core::EncodeErrorKind::NotEnoughBytes { .. } => {
+                            buffer.resize(buffer.len() * 2, 0);
+                            debug!("encoder buffer resized to: {}", buffer.len() * 2);
+                        }
+                        _ => Err(e).context("bitmap encode error")?,
+                    },
+                    BitmapEncodeError::Rle(e) => Err(e).context("bitmap RLE encode error")?,
                 },
                 Ok(len) => break len,
             }
@@ -495,15 +622,27 @@ impl fmt::Debug for QoizHandler {
 
 #[cfg(feature = "qoiz")]
 impl QoizHandler {
-    fn new(codec_id: u8) -> Self {
+    fn new(codec_id: u8) -> Result<Self> {
         let mut zctxt = zstd_safe::CCtx::default();
 
-        zctxt.set_parameter(zstd_safe::CParameter::CompressionLevel(3)).unwrap();
+        zctxt
+            .set_parameter(zstd_safe::CParameter::CompressionLevel(3))
+            .map_err(|code| {
+                anyhow!(
+                    "failed to set zstd compression level: {}",
+                    zstd_safe::get_error_name(code)
+                )
+            })?;
         zctxt
             .set_parameter(zstd_safe::CParameter::EnableLongDistanceMatching(true))
-            .unwrap();
+            .map_err(|code| {
+                anyhow!(
+                    "failed to set zstd enable long distance matching: {}",
+                    zstd_safe::get_error_name(code)
+                )
+            })?;
 
-        Self { codec_id, zctxt }
+        Ok(Self { codec_id, zctxt })
     }
 }
 
@@ -525,7 +664,7 @@ impl BitmapUpdateHandler for QoizHandler {
                     &mut inb,
                     zstd_safe::zstd_sys::ZSTD_EndDirective::ZSTD_e_flush,
                 )
-                .map_err(|code| anyhow::anyhow!("failed to zstd compress: {}", zstd_safe::get_error_name(code)))?;
+                .map_err(|code| anyhow!("failed to Zstd compress: {}", zstd_safe::get_error_name(code)))?;
             if res == 0 {
                 break;
             }
@@ -537,18 +676,61 @@ impl BitmapUpdateHandler for QoizHandler {
     }
 }
 
+#[cfg(feature = "nscodec")]
+#[derive(Clone, Debug)]
+struct NsCodecHandler {
+    codec_id: u8,
+    color_loss_level: u8,
+}
+
+#[cfg(feature = "nscodec")]
+impl NsCodecHandler {
+    fn new(codec_id: u8, color_loss_level: u8) -> Self {
+        Self {
+            codec_id,
+            color_loss_level,
+        }
+    }
+}
+
+#[cfg(feature = "nscodec")]
+impl BitmapUpdateHandler for NsCodecHandler {
+    fn handle(&mut self, bitmap: &BitmapUpdate) -> Result<UpdateFragmenter> {
+        let data = ironrdp_nscodec::encoder::encode(
+            &bitmap.data,
+            bitmap.width.get(),
+            bitmap.height.get(),
+            bitmap.stride.get(),
+            bitmap.format,
+            self.color_loss_level,
+        );
+        set_surface(bitmap, self.codec_id, &data)
+    }
+}
+
 #[cfg(feature = "qoi")]
 fn qoi_encode(bitmap: &BitmapUpdate) -> Result<Vec<u8>> {
     use ironrdp_graphics::image_processing::PixelFormat::*;
+    // Map every 4-byte input — whether it nominally has an alpha byte or
+    // an "X" filler — to the 3-channel-output `*x` variant of
+    // `RawChannels`. The qoi crate selects `Channels::Rgb` vs
+    // `Channels::Rgba` for the QOI header from this enum: `*x` and `*r/g/b`
+    // produce `Rgb`; `*a` produces `Rgba`. The `ironrdp-session` NSCodec-
+    // free decode path in `fast_path.rs::qoi_apply` only supports
+    // `Channels::Rgb` and explicitly drops `Channels::Rgba` frames with
+    // `WARN: Unsupported RGBA QOI data`, so the previous "honest" mapping
+    // (`BgrA32 -> Bgra`, etc.) produced output that no IronRDP client
+    // could decode — every QOI session rendered a blank screen.
+    //
+    // Server-side bitmap captures are functionally opaque (the alpha byte
+    // is either always 0xFF or treated as filler), so discarding it is
+    // safe and matches what every successful legacy bitmap path
+    // already does.
     let raw_channels = match bitmap.format {
-        ARgb32 => qoi::RawChannels::Argb,
-        XRgb32 => qoi::RawChannels::Xrgb,
-        ABgr32 => qoi::RawChannels::Abgr,
-        XBgr32 => qoi::RawChannels::Xbgr,
-        BgrA32 => qoi::RawChannels::Bgra,
-        BgrX32 => qoi::RawChannels::Bgrx,
-        RgbA32 => qoi::RawChannels::Rgba,
-        RgbX32 => qoi::RawChannels::Rgbx,
+        ARgb32 | XRgb32 => qoi::RawChannels::Xrgb,
+        ABgr32 | XBgr32 => qoi::RawChannels::Xbgr,
+        BgrA32 | BgrX32 => qoi::RawChannels::Bgrx,
+        RgbA32 | RgbX32 => qoi::RawChannels::Rgbx,
     };
     let enc = qoi::EncoderBuilder::new(&bitmap.data, bitmap.width.get().into(), bitmap.height.get().into())
         .stride(bitmap.stride.get())

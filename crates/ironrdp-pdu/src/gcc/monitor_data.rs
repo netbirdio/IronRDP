@@ -1,7 +1,7 @@
 use bitflags::bitflags;
 use ironrdp_core::{
-    cast_length, ensure_fixed_part_size, invalid_field_err, Decode, DecodeResult, Encode, EncodeResult, ReadCursor,
-    WriteCursor,
+    Decode, DecodeResult, Encode, EncodeResult, ReadCursor, WriteCursor, cast_length, ensure_fixed_part_size,
+    invalid_field_err,
 };
 
 pub const MONITOR_COUNT_SIZE: usize = 4;
@@ -11,6 +11,7 @@ pub const MONITOR_FLAGS_SIZE: usize = 4;
 const MONITOR_COUNT_MAX: usize = 16;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
 pub struct ClientMonitorData {
     pub monitors: Vec<Monitor>,
 }
@@ -49,13 +50,13 @@ impl<'de> Decode<'de> for ClientMonitorData {
         ensure_fixed_part_size!(in: src);
 
         let _flags = src.read_u32(); // is unused
-        let monitor_count = src.read_u32();
+        let monitor_count = cast_length!("number of monitors", src.read_u32())?;
 
-        if monitor_count > MONITOR_COUNT_MAX as u32 {
+        if monitor_count > MONITOR_COUNT_MAX {
             return Err(invalid_field_err!("nMonitors", "too many monitors"));
         }
 
-        let mut monitors = Vec::with_capacity(monitor_count as usize);
+        let mut monitors = Vec::with_capacity(monitor_count);
         for _ in 0..monitor_count {
             monitors.push(Monitor::decode(src)?);
         }
@@ -65,6 +66,7 @@ impl<'de> Decode<'de> for ClientMonitorData {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
 pub struct Monitor {
     pub left: i32,
     pub top: i32,
@@ -124,6 +126,7 @@ impl<'de> Decode<'de> for Monitor {
 
 bitflags! {
     #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+    #[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
     pub struct MonitorFlags: u32 {
         const PRIMARY = 1;
     }

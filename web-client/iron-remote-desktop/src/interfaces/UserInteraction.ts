@@ -1,10 +1,10 @@
-﻿import type { ScreenScale } from '../enums/ScreenScale';
+import type { ScreenScale } from '../enums/ScreenScale';
 import type { NewSessionInfo } from './NewSessionInfo';
-import type { SessionEvent } from './session-event';
 import { ConfigBuilder } from '../services/ConfigBuilder';
 import type { Config } from '../services/Config';
 import type { Extension } from './Extension';
 import type { Callback } from '../lib/Observable';
+import type { FileTransferProvider } from './FileTransferProvider';
 
 export interface UserInteraction {
     setVisibility(state: boolean): void;
@@ -21,15 +21,37 @@ export interface UserInteraction {
 
     metaKey(): void;
 
+    ctrlC(): void;
+
+    ctrlV(): void;
+
     shutdown(): void;
 
     setCursorStyleOverride(style: string | null): void;
 
-    onSessionEvent(callback: Callback<SessionEvent>): void;
+    onWarningCallback(callback: Callback<string>): void;
+
+    onClipboardRemoteUpdateCallback(callback: Callback<void>): void;
 
     resize(width: number, height: number, scale?: number): void;
 
     setEnableClipboard(enable: boolean): void;
 
+    setEnableAutoClipboard(enable: boolean): void;
+
+    saveRemoteClipboardData(): Promise<void>;
+
+    sendClipboardData(): Promise<void>;
+
     invokeExtension(ext: Extension): void;
+
+    /**
+     * Enable file transfer support. Must be called before connect().
+     * The provider becomes active after connect() resolves.
+     * Implicitly enables clipboard (required for file transfer protocol).
+     *
+     * @param provider - Protocol-specific file transfer provider (e.g., RdpFileTransferProvider)
+     * @returns The same provider, with monitoring hooks composed in
+     */
+    enableFileTransfer(provider: FileTransferProvider): FileTransferProvider;
 }

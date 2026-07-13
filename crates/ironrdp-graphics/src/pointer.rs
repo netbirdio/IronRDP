@@ -236,7 +236,7 @@ impl DecodedPointer {
             let compute_inverted_pixel = if target.should_invert_pixels_using_check_pattern() {
                 |row_idx: u16, col_idx: u16| -> [u8; 4] {
                     // Checkered pattern is used to represent inverted pixels.
-                    if (row_idx + col_idx) % 2 == 0 {
+                    if (row_idx + col_idx).is_multiple_of(2) {
                         [0xff, 0xff, 0xff, 0xff]
                     } else {
                         [0x00, 0x00, 0x00, 0xff]
@@ -260,9 +260,12 @@ impl DecodedPointer {
                 } else if target.should_premultiply_alpha() {
                     // Calculate premultiplied alpha via integer arithmetic
                     let with_premultiplied_alpha = [
-                        ((color[0] as u16 * color[0] as u16) >> 8) as u8,
-                        ((color[1] as u16 * color[1] as u16) >> 8) as u8,
-                        ((color[2] as u16 * color[2] as u16) >> 8) as u8,
+                        u8::try_from((u16::from(color[0]) * u16::from(color[0])) >> 8)
+                            .expect("(u16 >> 8) fits into u8"),
+                        u8::try_from((u16::from(color[1]) * u16::from(color[1])) >> 8)
+                            .expect("(u16 >> 8) fits into u8"),
+                        u8::try_from((u16::from(color[2]) * u16::from(color[2])) >> 8)
+                            .expect("(u16 >> 8) fits into u8"),
                         color[3],
                     ];
                     bitmap_data.extend_from_slice(&with_premultiplied_alpha);

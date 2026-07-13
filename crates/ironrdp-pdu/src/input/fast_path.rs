@@ -1,11 +1,11 @@
 use bit_field::BitField as _;
 use bitflags::bitflags;
 use ironrdp_core::{
-    cast_length, ensure_fixed_part_size, ensure_size, invalid_field_err, other_err, Decode, DecodeResult, Encode,
-    EncodeResult, ReadCursor, WriteCursor,
+    Decode, DecodeResult, Encode, EncodeResult, ReadCursor, WriteCursor, cast_length, ensure_fixed_part_size,
+    ensure_size, invalid_field_err, other_err,
 };
-use num_derive::{FromPrimitive, ToPrimitive};
-use num_traits::{FromPrimitive as _, ToPrimitive as _};
+use num_derive::FromPrimitive;
+use num_traits::FromPrimitive as _;
 
 use crate::fast_path::EncryptionFlags;
 use crate::input::{MousePdu, MouseRelPdu, MouseXPdu};
@@ -13,6 +13,7 @@ use crate::per;
 
 /// Implements the Fast-Path RDP message header PDU.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
 pub struct FastPathInputHeader {
     pub flags: EncryptionFlags,
     pub data_length: usize,
@@ -51,9 +52,7 @@ impl Encode for FastPathInputHeader {
 
     fn size(&self) -> usize {
         let num_events_length = if self.num_events < 16 { 0 } else { 1 };
-        Self::FIXED_PART_SIZE
-            + per::sizeof_length(self.data_length as u16 + num_events_length as u16 + 1)
-            + num_events_length
+        Self::FIXED_PART_SIZE + per::sizeof_length(self.data_length + num_events_length + 1) + num_events_length
     }
 }
 
@@ -62,7 +61,7 @@ impl<'de> Decode<'de> for FastPathInputHeader {
         ensure_fixed_part_size!(in: src);
 
         let header = src.read_u8();
-        let flags = EncryptionFlags::from_bits_truncate(header.get_bits(6..8));
+        let flags = EncryptionFlags::from_bits_retain(header.get_bits(6..8));
         let mut num_events = header.get_bits(2..6);
         let (length, sizeof_length) = per::read_length(src).map_err(|e| other_err!("perLen", source: e))?;
 
@@ -78,7 +77,7 @@ impl<'de> Decode<'de> for FastPathInputHeader {
             0
         };
 
-        let data_length = length as usize - sizeof_length - 1 - num_events_length;
+        let data_length = usize::from(length) - sizeof_length - 1 - num_events_length;
 
         Ok(FastPathInputHeader {
             flags,
@@ -88,7 +87,8 @@ impl<'de> Decode<'de> for FastPathInputHeader {
     }
 }
 
-#[derive(Debug, Copy, Clone, PartialEq, Eq, FromPrimitive, ToPrimitive)]
+#[derive(Debug, Copy, Clone, PartialEq, Eq, FromPrimitive)]
+#[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
 #[repr(u8)]
 pub enum FastpathInputEventType {
     ScanCode = 0x0000,
@@ -100,7 +100,18 @@ pub enum FastpathInputEventType {
     QoeTimestamp = 0x0006,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+impl FastpathInputEventType {
+    #[expect(
+        clippy::as_conversions,
+        reason = "guarantees discriminant layout, and as is the only way to cast enum -> primitive"
+    )]
+    fn as_u8(self) -> u8 {
+        self as u8
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
 pub enum FastPathInputEvent {
     KeyboardEvent(KeyboardFlags, u8),
     UnicodeKeyboardEvent(KeyboardFlags, u16),
@@ -132,7 +143,7 @@ impl Encode for FastPathInputEvent {
             FastPathInputEvent::SyncEvent(flags) => (flags.bits(), FastpathInputEventType::Sync),
         };
         header.set_bits(0..5, flags);
-        header.set_bits(5..8, code.to_u8().unwrap());
+        header.set_bits(5..8, code.as_u8());
         dst.write_u8(header);
         match self {
             FastPathInputEvent::KeyboardEvent(_, code) => {
@@ -227,6 +238,7 @@ impl<'de> Decode<'de> for FastPathInputEvent {
 
 bitflags! {
     #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+    #[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
     pub struct KeyboardFlags: u8 {
         const RELEASE = 0x01;
         const EXTENDED = 0x02;
@@ -236,6 +248,7 @@ bitflags! {
 
 bitflags! {
     #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+    #[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
     pub struct SynchronizeFlags: u8 {
         const SCROLL_LOCK = 0x01;
         const NUM_LOCK = 0x02;
@@ -245,10 +258,46 @@ bitflags! {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct FastPathInput(pub Vec<FastPathInputEvent>);
+pub struct FastPathInput(
+    /// INVARIANT: (1..=255).contains(len()) = at least one, and at most 255 elements.
+    Vec<FastPathInputEvent>,
+);
+
+// Hand-rolled because `derive(Arbitrary)` cannot encode the 1..=255 length
+// invariant. Without this constraint, encode()/size() panic via u8::try_from
+// on out-of-range lengths under fuzz.
+#[cfg(feature = "arbitrary")]
+impl<'a> arbitrary::Arbitrary<'a> for FastPathInput {
+    fn arbitrary(u: &mut arbitrary::Unstructured<'a>) -> arbitrary::Result<Self> {
+        let len = u.int_in_range::<usize>(1..=255)?;
+        let mut events = Vec::with_capacity(len);
+        for _ in 0..len {
+            events.push(FastPathInputEvent::arbitrary(u)?);
+        }
+        Ok(Self(events))
+    }
+}
 
 impl FastPathInput {
     const NAME: &'static str = "FastPathInput";
+
+    pub fn new(input_events: Vec<FastPathInputEvent>) -> DecodeResult<Self> {
+        // Ensure the invariant on `input_events.len()` is respected.
+        if !(1..=255usize).contains(&input_events.len()) {
+            return Err(invalid_field_err!("nEvents", "invalid number of input events"));
+        }
+
+        Ok(Self(input_events))
+    }
+
+    pub fn single(input_event: FastPathInputEvent) -> Self {
+        // A single element upholds the invariant.
+        Self(vec![input_event])
+    }
+
+    pub fn input_events(&self) -> &[FastPathInputEvent] {
+        &self.0
+    }
 }
 
 impl Encode for FastPathInput {
@@ -261,7 +310,7 @@ impl Encode for FastPathInput {
 
         let data_length = self.0.iter().map(Encode::size).sum::<usize>();
         let header = FastPathInputHeader {
-            num_events: self.0.len() as u8,
+            num_events: u8::try_from(self.0.len()).expect("per invariant (1..=255).contains(num_events.len())"),
             flags: EncryptionFlags::empty(),
             data_length,
         };
@@ -281,7 +330,8 @@ impl Encode for FastPathInput {
     fn size(&self) -> usize {
         let data_length = self.0.iter().map(Encode::size).sum::<usize>();
         let header = FastPathInputHeader {
-            num_events: self.0.len() as u8,
+            num_events: u8::try_from(self.0.len())
+                .expect("INVARIANT: num_events is within the range of 1 to 255, inclusive"),
             flags: EncryptionFlags::empty(),
             data_length,
         };
@@ -292,10 +342,10 @@ impl Encode for FastPathInput {
 impl<'de> Decode<'de> for FastPathInput {
     fn decode(src: &mut ReadCursor<'de>) -> DecodeResult<Self> {
         let header = FastPathInputHeader::decode(src)?;
-        let events = (0..header.num_events)
-            .map(|_| FastPathInputEvent::decode(src))
+        let events = core::iter::repeat_with(|| FastPathInputEvent::decode(src))
+            .take(usize::from(header.num_events))
             .collect::<Result<Vec<_>, _>>()?;
 
-        Ok(Self(events))
+        Self::new(events)
     }
 }

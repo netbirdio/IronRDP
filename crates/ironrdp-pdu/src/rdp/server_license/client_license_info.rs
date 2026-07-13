@@ -2,7 +2,7 @@ use std::io;
 
 use byteorder::{LittleEndian, WriteBytesExt as _};
 use ironrdp_core::{
-    ensure_size, invalid_field_err, Decode as _, DecodeResult, Encode as _, EncodeResult, ReadCursor, WriteCursor,
+    Decode as _, DecodeResult, Encode as _, EncodeResult, ReadCursor, WriteCursor, ensure_size, invalid_field_err,
 };
 use md5::Digest as _;
 
@@ -12,9 +12,9 @@ use crate::rdp::headers::{BasicSecurityHeader, BasicSecurityHeaderFlags};
 use crate::rdp::server_license::client_new_license_request::{compute_master_secret, compute_session_key_blob};
 use crate::rdp::server_license::client_platform_challenge_response::CLIENT_HARDWARE_IDENTIFICATION_SIZE;
 use crate::rdp::server_license::{
-    compute_mac_data, BlobHeader, BlobType, LicenseEncryptionData, LicenseHeader, PreambleFlags, PreambleType,
-    PreambleVersion, ServerLicenseError, ServerLicenseRequest, KEY_EXCHANGE_ALGORITHM_RSA, MAC_SIZE, PLATFORM_ID,
-    PREAMBLE_SIZE, RANDOM_NUMBER_SIZE,
+    BlobHeader, BlobType, KEY_EXCHANGE_ALGORITHM_RSA, LicenseEncryptionData, LicenseHeader, MAC_SIZE, PLATFORM_ID,
+    PREAMBLE_SIZE, PreambleFlags, PreambleType, PreambleVersion, RANDOM_NUMBER_SIZE, ServerLicenseError,
+    ServerLicenseRequest, compute_mac_data,
 };
 
 const LICENSE_INFO_STATIC_FIELDS_SIZE: usize = 20;
@@ -23,6 +23,7 @@ const LICENSE_INFO_STATIC_FIELDS_SIZE: usize = 20;
 ///
 /// [2.2.2.3]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpele/9407b2eb-f180-4827-9488-cdbff4a5d4ea
 #[derive(Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
 pub struct ClientLicenseInfo {
     pub license_header: LicenseHeader,
     pub client_random: Vec<u8>,
@@ -80,7 +81,7 @@ impl ClientLicenseInfo {
         let mut rc4 = Rc4::new(&license_key);
         let encrypted_hwid = rc4.process(&hardware_id);
 
-        let mac_data = compute_mac_data(mac_salt_key, &hardware_id);
+        let mac_data = compute_mac_data(mac_salt_key, &hardware_id)?;
 
         let size = RANDOM_NUMBER_SIZE
             + PREAMBLE_SIZE
@@ -97,7 +98,8 @@ impl ClientLicenseInfo {
             preamble_message_type: PreambleType::LicenseInfo,
             preamble_flags: PreambleFlags::empty(),
             preamble_version: PreambleVersion::V3,
-            preamble_message_size: (size) as u16,
+            preamble_message_size: u16::try_from(size)
+                .map_err(|_| ServerLicenseError::InvalidField("preamble message size"))?,
         };
 
         Ok((
@@ -116,9 +118,7 @@ impl ClientLicenseInfo {
             },
         ))
     }
-}
 
-impl ClientLicenseInfo {
     pub fn encode(&self, dst: &mut WriteCursor<'_>) -> EncodeResult<()> {
         ensure_size!(in: dst, size: self.size());
 
@@ -142,22 +142,6 @@ impl ClientLicenseInfo {
         Ok(())
     }
 
-    pub fn name(&self) -> &'static str {
-        Self::NAME
-    }
-
-    pub fn size(&self) -> usize {
-        self.license_header.size()
-            + LICENSE_INFO_STATIC_FIELDS_SIZE
-            + RANDOM_NUMBER_SIZE
-            + self.encrypted_premaster_secret.len()
-            + self.license_info.len()
-            + self.encrypted_hwid.len()
-            + MAC_SIZE
-    }
-}
-
-impl ClientLicenseInfo {
     pub fn decode(license_header: LicenseHeader, src: &mut ReadCursor<'_>) -> DecodeResult<Self> {
         if license_header.preamble_message_type != PreambleType::LicenseInfo {
             return Err(invalid_field_err!("preambleMessageType", "unexpected preamble type"));
@@ -206,5 +190,19 @@ impl ClientLicenseInfo {
             encrypted_hwid,
             mac_data,
         })
+    }
+
+    pub fn name(&self) -> &'static str {
+        Self::NAME
+    }
+
+    pub fn size(&self) -> usize {
+        self.license_header.size()
+            + LICENSE_INFO_STATIC_FIELDS_SIZE
+            + RANDOM_NUMBER_SIZE
+            + self.encrypted_premaster_secret.len()
+            + self.license_info.len()
+            + self.encrypted_hwid.len()
+            + MAC_SIZE
     }
 }

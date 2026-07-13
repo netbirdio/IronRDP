@@ -1,6 +1,8 @@
+use std::io::Cursor;
+
 use ironrdp_core::{
-    cast_int, ensure_fixed_part_size, invalid_field_err, Decode, DecodeResult, Encode, EncodeResult, ReadCursor,
-    WriteCursor,
+    Decode, DecodeResult, Encode, EncodeResult, ReadCursor, WriteCursor, cast_int, ensure_fixed_part_size,
+    invalid_field_err,
 };
 
 /// Maximum size of PNG image that could be placed on the clipboard.
@@ -281,16 +283,14 @@ impl BitmapInfoHeader {
     fn width(&self) -> u16 {
         let abs = self.width.abs();
         debug_assert!(abs <= 10_000);
-        // Per the invariant on self.width, this cast is infallible.
-        u16::try_from(abs).unwrap()
+        u16::try_from(abs).expect("per the invariant on self.width, this cast is infallible")
     }
 
     // INVARIANT: output (height) <= 10_000
     fn height(&self) -> u16 {
         let abs = self.height.abs();
         debug_assert!(abs <= 10_000);
-        // Per the invariant on self.height, this cast is infallible.
-        u16::try_from(abs).unwrap()
+        u16::try_from(abs).expect("per the invariant on self.height, this cast is infallible")
     }
 
     fn is_bottom_up(&self) -> bool {
@@ -681,7 +681,6 @@ fn top_down_rgba_to_bottom_up_bgra(
     let width = u16::try_from(info.width).map_err(|_| BitmapError::WidthTooBig)?;
     let height = u16::try_from(info.height).map_err(|_| BitmapError::HeightTooBig)?;
 
-    #[expect(clippy::arithmetic_side_effects)] // width * 4 <= 10_000 * 4 < u32::MAX
     let stride = usize::from(width) * 4;
 
     let src_rows = src_bitmap.chunks_exact(stride);
@@ -735,13 +734,15 @@ fn top_down_rgba_to_bottom_up_bgra(
 }
 
 fn decode_png(mut input: &[u8]) -> Result<(png::OutputInfo, Vec<u8>), BitmapError> {
-    let mut decoder = png::Decoder::new(&mut input);
+    let mut decoder = png::Decoder::new(Cursor::new(&mut input));
 
     // We need to produce 32-bit DIB, so we should expand the palette to 32-bit RGBA.
     decoder.set_transformations(png::Transformations::ALPHA | png::Transformations::EXPAND);
 
     let mut reader = decoder.read_info()?;
-    let output_buffer_len = reader.output_buffer_size();
+    let Some(output_buffer_len) = reader.output_buffer_size() else {
+        return Err(BitmapError::BufferTooBig);
+    };
 
     // Prevent allocation of huge buffers.
     ensure(output_buffer_len <= MAX_BUFFER_SIZE).ok_or(BitmapError::BufferTooBig)?;

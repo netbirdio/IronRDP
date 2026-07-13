@@ -1,6 +1,6 @@
 use core::cmp::{max, min};
 
-use ironrdp_core::{ensure_fixed_part_size, Decode, DecodeResult, Encode, EncodeResult, ReadCursor, WriteCursor};
+use ironrdp_core::{Decode, DecodeResult, Encode, EncodeResult, ReadCursor, WriteCursor, ensure_fixed_part_size};
 
 pub(crate) mod private {
     pub struct BaseRectangle {
@@ -90,6 +90,7 @@ pub trait Rectangle: RectangleImpl {
 /// This struct is defined as an **inclusive** rectangle.
 /// That is, the pixel at coordinate (right, bottom) is included in the rectangle.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
 pub struct InclusiveRectangle {
     pub left: u16,
     pub top: u16,
@@ -101,6 +102,7 @@ pub struct InclusiveRectangle {
 /// This struct is defined as an **exclusive** rectangle.
 /// That is, the pixel at coordinate (right, bottom) is not included in the rectangle.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
 pub struct ExclusiveRectangle {
     pub left: u16,
     pub top: u16,
@@ -149,10 +151,12 @@ impl_rectangle!(InclusiveRectangle);
 impl_rectangle!(ExclusiveRectangle);
 
 impl Rectangle for InclusiveRectangle {
+    /// INVARIANT: `0 < output (width)`
     fn width(&self) -> u16 {
         self.right - self.left + 1
     }
 
+    /// INVARIANT: `0 < output (height)`
     fn height(&self) -> u16 {
         self.bottom - self.top + 1
     }

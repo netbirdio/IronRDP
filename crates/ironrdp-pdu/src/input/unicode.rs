@@ -1,10 +1,11 @@
 use bitflags::bitflags;
 use ironrdp_core::{
-    ensure_fixed_part_size, read_padding, write_padding, Decode, DecodeResult, Encode, EncodeResult, ReadCursor,
-    WriteCursor,
+    Decode, DecodeResult, Encode, EncodeResult, ReadCursor, WriteCursor, ensure_fixed_part_size, read_padding,
+    write_padding,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
 pub struct UnicodePdu {
     pub flags: KeyboardFlags,
     pub unicode_code: u16,
@@ -40,7 +41,7 @@ impl<'de> Decode<'de> for UnicodePdu {
     fn decode(src: &mut ReadCursor<'de>) -> DecodeResult<Self> {
         ensure_fixed_part_size!(in: src);
 
-        let flags = KeyboardFlags::from_bits_truncate(src.read_u16());
+        let flags = KeyboardFlags::from_bits_retain(src.read_u16());
         let unicode_code = src.read_u16();
         read_padding!(src, 2);
 
@@ -50,7 +51,10 @@ impl<'de> Decode<'de> for UnicodePdu {
 
 bitflags! {
     #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+    #[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
     pub struct KeyboardFlags: u16 {
         const RELEASE = 0x8000;
+
+        const _ = !0;
     }
 }

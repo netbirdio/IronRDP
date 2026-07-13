@@ -4,21 +4,22 @@
 #![allow(clippy::print_stdout)]
 
 use core::net::SocketAddr;
-use core::num::{NonZero, NonZeroU16, NonZeroUsize};
+use core::num::{NonZeroU16, NonZeroUsize};
+use std::io;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 use anyhow::Context as _;
 use ironrdp::cliprdr::backend::{CliprdrBackend, CliprdrBackendFactory};
 use ironrdp::connector::DesktopSize;
-use ironrdp::rdpsnd::pdu::{AudioFormat, ClientAudioFormatPdu, WaveFormat};
-use ironrdp::rdpsnd::server::{RdpsndServerHandler, RdpsndServerMessage};
+use ironrdp::rdpsnd::pdu::{AudioFormat, WaveFormat};
+use ironrdp::rdpsnd::server::{NegotiatedFormat, RdpsndError, RdpsndServerHandler, RdpsndServerMessage};
 use ironrdp::server::tokio::sync::mpsc::UnboundedSender;
-use ironrdp::server::tokio::time::{self, sleep, Duration};
+use ironrdp::server::tokio::time::{self, Duration, sleep};
 use ironrdp::server::{
-    tokio, BitmapUpdate, CliprdrServerFactory, Credentials, DisplayUpdate, KeyboardEvent, MouseEvent, PixelFormat,
-    RdpServer, RdpServerDisplay, RdpServerDisplayUpdates, RdpServerInputHandler, ServerEvent, ServerEventSender,
-    SoundServerFactory, TlsIdentityCtx,
+    BitmapUpdate, CliprdrServerFactory, Credentials, DisplayUpdate, KeyboardEvent, MouseEvent, PixelFormat, RdpServer,
+    RdpServerDisplay, RdpServerDisplayUpdates, RdpServerInputHandler, ServerEvent, ServerEventSender,
+    SoundServerFactory, TlsIdentityCtx, tokio,
 };
 use ironrdp_cliprdr_native::StubCliprdrBackend;
 use rand::prelude::*;
@@ -108,8 +109,8 @@ fn parse_args() -> anyhow::Result<Action> {
 
 fn setup_logging() -> anyhow::Result<()> {
     use tracing::metadata::LevelFilter;
-    use tracing_subscriber::prelude::*;
     use tracing_subscriber::EnvFilter;
+    use tracing_subscriber::prelude::*;
 
     let fmt_layer = tracing_subscriber::fmt::layer().compact();
 
@@ -153,21 +154,24 @@ struct DisplayUpdates;
 
 #[async_trait::async_trait]
 impl RdpServerDisplayUpdates for DisplayUpdates {
-    async fn next_update(&mut self) -> Option<DisplayUpdate> {
+    async fn next_update(&mut self) -> anyhow::Result<Option<DisplayUpdate>> {
         sleep(Duration::from_millis(100)).await;
         let mut rng = rand::rng();
 
         let y: u16 = rng.random_range(0..HEIGHT);
-        let height = NonZeroU16::new(rng.random_range(1..=HEIGHT.checked_sub(y).unwrap())).unwrap();
+        let height = rng.random_range(1..=HEIGHT.checked_sub(y).expect("never underflow"));
+        let height = NonZeroU16::new(height).expect("never zero");
+
         let x: u16 = rng.random_range(0..WIDTH);
-        let width = NonZeroU16::new(rng.random_range(1..=WIDTH.checked_sub(x).unwrap())).unwrap();
+        let width = rng.random_range(1..=WIDTH.checked_sub(x).expect("never underflow"));
+        let width = NonZeroU16::new(width).expect("never zero");
+
         let capacity = NonZeroUsize::from(width)
             .checked_mul(NonZeroUsize::from(height))
-            .unwrap()
+            .expect("never overflow")
             .get()
             .checked_mul(4)
-            .unwrap();
-
+            .expect("never overflow");
         let mut data = Vec::with_capacity(capacity);
         for _ in 0..(data.capacity() / 4) {
             data.push(rng.random());
@@ -177,7 +181,9 @@ impl RdpServerDisplayUpdates for DisplayUpdates {
         }
 
         info!("get_update +{x}+{y} {width}x{height}");
-        let stride = NonZeroUsize::from(width).checked_mul(NonZero::new(4).unwrap()).unwrap();
+        let stride = NonZeroUsize::from(width)
+            .checked_mul(NonZeroUsize::new(4).expect("never zero"))
+            .expect("never overflow");
         let bitmap = BitmapUpdate {
             x,
             y,
@@ -187,7 +193,7 @@ impl RdpServerDisplayUpdates for DisplayUpdates {
             data: data.into(),
             stride,
         };
-        Some(DisplayUpdate::Bitmap(bitmap))
+        Ok(Some(DisplayUpdate::Bitmap(bitmap)))
     }
 }
 
@@ -230,8 +236,7 @@ struct StubSoundServerFactory {
 
 impl ServerEventSender for StubSoundServerFactory {
     fn set_sender(&mut self, sender: UnboundedSender<ServerEvent>) {
-        let mut inner = self.inner.lock().unwrap();
-
+        let mut inner = self.inner.lock().expect("poisoned");
         inner.ev_sender = Some(sender);
     }
 }
@@ -249,17 +254,6 @@ impl SoundServerFactory for StubSoundServerFactory {
 struct SndHandler {
     inner: Arc<Mutex<Inner>>,
     task: Option<tokio::task::JoinHandle<()>>,
-}
-
-impl SndHandler {
-    fn choose_format(&self, client_formats: &[AudioFormat]) -> Option<u16> {
-        for (n, fmt) in client_formats.iter().enumerate() {
-            if self.get_formats().contains(fmt) {
-                return u16::try_from(n).ok();
-            }
-        }
-        None
-    }
 }
 
 impl RdpsndServerHandler for SndHandler {
@@ -286,30 +280,32 @@ impl RdpsndServerHandler for SndHandler {
         ]
     }
 
-    fn start(&mut self, client_format: &ClientAudioFormatPdu) -> Option<u16> {
-        debug!(?client_format);
+    fn choose_format<'a>(&mut self, common: &'a [NegotiatedFormat]) -> Option<&'a NegotiatedFormat> {
+        debug!(?common);
 
-        let Some(nfmt) = self.choose_format(&client_format.formats) else {
-            return Some(0);
-        };
+        // The crate hands us the formats common to both peers in our preference
+        // order; take the most-preferred one.
+        common.first()
+    }
 
-        let fmt = client_format.formats[usize::from(nfmt)].clone();
+    fn start(&mut self, format: &NegotiatedFormat) -> Result<(), Box<dyn RdpsndError>> {
+        let fmt = format.format().clone();
 
         let mut opus_enc = if fmt.format == WaveFormat::OPUS {
-            let n_channels: opus::Channels = match fmt.n_channels {
-                1 => opus::Channels::Mono,
-                2 => opus::Channels::Stereo,
-                n => {
-                    warn!("Invalid OPUS channels: {}", n);
-                    return Some(0);
-                }
+            let n_channels: opus2::Channels = match fmt.n_channels {
+                1 => opus2::Channels::Mono,
+                2 => opus2::Channels::Stereo,
+                // Init failure: decline the format instead of leaving the channel
+                // negotiated-but-silent (the crate logs the error and skips audio).
+                n => return Err(Box::new(io::Error::other(format!("invalid OPUS channels: {n}")))),
             };
 
-            match opus::Encoder::new(fmt.n_samples_per_sec, n_channels, opus::Application::Audio) {
+            match opus2::Encoder::new(fmt.n_samples_per_sec, n_channels, opus2::Application::Audio) {
                 Ok(enc) => Some(enc),
                 Err(err) => {
-                    warn!("Failed to create OPUS encoder: {}", err);
-                    return Some(0);
+                    return Err(Box::new(io::Error::other(format!(
+                        "failed to create OPUS encoder: {err}"
+                    ))));
                 }
             }
         } else {
@@ -337,7 +333,7 @@ impl RdpsndServerHandler for SndHandler {
                     wave.into_iter().flat_map(|value| value.to_le_bytes()).collect()
                 };
 
-                let inner = inner.lock().unwrap();
+                let inner = inner.lock().expect("poisoned");
                 if let Some(sender) = inner.ev_sender.as_ref() {
                     let _ = sender.send(ServerEvent::Rdpsnd(RdpsndServerMessage::Wave(data, ts)));
                 }
@@ -345,7 +341,7 @@ impl RdpsndServerHandler for SndHandler {
             }
         }));
 
-        Some(nfmt)
+        Ok(())
     }
 
     fn stop(&mut self) {
@@ -360,19 +356,23 @@ fn generate_sine_wave(sample_rate: u32, frequency: f32, duration_ms: u64, phase:
     use core::f32::consts::PI;
 
     let total_samples = (u64::from(sample_rate) * duration_ms) / 1000;
+
+    #[expect(clippy::as_conversions)]
     let delta_phase = 2.0 * PI * frequency / sample_rate as f32;
+
     let amplitude = 32767.0; // Max amplitude for 16-bit audio
 
-    let capacity = (total_samples as usize) * 2; // 2 channels
+    let capacity = usize::try_from(total_samples).expect("u64-to-usize") * 2; // 2 channels
     let mut samples = Vec::with_capacity(capacity);
 
     for _ in 0..total_samples {
         let sample = (*phase).sin();
         *phase += delta_phase;
-        // Wrap phase to maintain precision and avoid overflow
+
+        // Wrap phase to maintain precision and avoid overflow.
         *phase %= 2.0 * PI;
 
-        #[expect(clippy::cast_possible_truncation)]
+        #[expect(clippy::as_conversions, clippy::cast_possible_truncation)]
         let sample_i16 = (sample * amplitude) as i16;
 
         // Write same sample to both channels (stereo)

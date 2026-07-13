@@ -2,15 +2,14 @@ import { loggingService } from './logging.service';
 import { scanCode } from '../lib/scancodes';
 import { ModifierKey } from '../enums/ModifierKey';
 import { LockKey } from '../enums/LockKey';
-import { SessionEventType } from '../enums/SessionEventType';
 import type { NewSessionInfo } from '../interfaces/NewSessionInfo';
 import { SpecialCombination } from '../enums/SpecialCombination';
 import type { ResizeEvent } from '../interfaces/ResizeEvent';
 import { ScreenScale } from '../enums/ScreenScale';
 import type { MousePosition } from '../interfaces/MousePosition';
-import type { IronError, IronErrorKind, SessionEvent } from '../interfaces/session-event';
 import type { ClipboardData } from '../interfaces/ClipboardData';
 import type { Session } from '../interfaces/Session';
+import { RotationUnit } from '../interfaces/DeviceEvent';
 import type { DeviceEvent } from '../interfaces/DeviceEvent';
 import type { RemoteDesktopModule } from '../interfaces/RemoteDesktopModule';
 import { ConfigBuilder } from './ConfigBuilder';
@@ -18,11 +17,13 @@ import type { Config } from './Config';
 import type { Extension } from '../interfaces/Extension';
 import { Observable } from '../lib/Observable';
 import type { SessionTerminationInfo } from '../interfaces/SessionTerminationInfo';
+import type { FileTransferProvider } from '../interfaces/FileTransferProvider';
 
 type OnRemoteClipboardChanged = (data: ClipboardData) => void;
-type OnRemoteReceivedFormatsList = () => void;
 type OnForceClipboardUpdate = () => void;
 type OnCanvasResized = () => void;
+type OnWarning = (data: string) => void;
+type OnClipboardRemoteUpdate = () => void;
 
 export class RemoteDesktopService {
     private module: RemoteDesktopModule;
@@ -30,12 +31,17 @@ export class RemoteDesktopService {
     private keyboardUnicodeMode: boolean = false;
     private backendSupportsUnicodeKeyboardShortcuts: boolean | undefined = undefined;
     private onRemoteClipboardChanged?: OnRemoteClipboardChanged;
-    private onRemoteReceivedFormatList?: OnRemoteReceivedFormatsList;
     private onForceClipboardUpdate?: OnForceClipboardUpdate;
     private onCanvasResized?: OnCanvasResized;
+    private onWarningCallback?: OnWarning;
+    private onClipboardRemoteUpdate?: OnClipboardRemoteUpdate;
+    private fileTransferProvider?: FileTransferProvider;
     private cursorHasOverride: boolean = false;
     private lastCursorStyle: string = 'default';
     private enableClipboard: boolean = true;
+    private _autoClipboard: boolean = true;
+
+    sessionStartedObservable: Observable<null> = new Observable();
 
     resizeObservable: Observable<ResizeEvent> = new Observable();
 
@@ -44,7 +50,6 @@ export class RemoteDesktopService {
 
     mousePositionObservable: Observable<MousePosition> = new Observable();
     changeVisibilityObservable: Observable<boolean> = new Observable();
-    sessionEventObservable: Observable<SessionEvent> = new Observable();
     scaleObservable: Observable<ScreenScale> = new Observable();
 
     dynamicResizeObservable: Observable<{ width: number; height: number }> = new Observable();
@@ -54,19 +59,26 @@ export class RemoteDesktopService {
         loggingService.info('Web bridge initialized.');
     }
 
+    get autoClipboard(): boolean {
+        return this._autoClipboard;
+    }
+
     // If set to false, the clipboard will not be enabled and the callbacks will not be registered to the Rust side
     setEnableClipboard(enable: boolean) {
         this.enableClipboard = enable;
     }
 
+    // If set to true, automatic clipboard synchronization with the server is enabled.
+    //
+    // If set to false, then the client must invoke `PublicAPI.saveRemoteClipboardData` and
+    // `PublicAPI.sendClipboardData` to write to clipboard and to send clipboard data to the server.
+    setEnableAutoClipboard(enable: boolean) {
+        this._autoClipboard = enable;
+    }
+
     /// Callback to set the local clipboard content to data received from the remote.
     setOnRemoteClipboardChanged(callback: OnRemoteClipboardChanged) {
         this.onRemoteClipboardChanged = callback;
-    }
-
-    /// Callback which is called when the remote sends a list of supported clipboard formats.
-    setOnRemoteReceivedFormatList(callback: OnRemoteReceivedFormatsList) {
-        this.onRemoteReceivedFormatList = callback;
     }
 
     /// Callback which is called when the remote requests a forced clipboard update (e.g. on
@@ -80,11 +92,53 @@ export class RemoteDesktopService {
         this.onCanvasResized = callback;
     }
 
+    /// Callback which is called when the warning event is emitted.
+    setOnWarningCallback(callback: OnWarning) {
+        this.onWarningCallback = callback;
+    }
+
+    /// Callback which is called when the clipboard remote update event is emitted.
+    setOnClipboardRemoteUpdate(callback: OnClipboardRemoteUpdate) {
+        this.onClipboardRemoteUpdate = callback;
+    }
+
+    /**
+     * Enable file transfer support. Must be called before connect().
+     * Implicitly enables clipboard (required for file transfer protocol).
+     *
+     * @param provider - Protocol-specific file transfer provider (e.g., RdpFileTransferProvider)
+     * @returns The same provider, for chaining
+     */
+    enableFileTransfer(provider: FileTransferProvider): FileTransferProvider {
+        this.fileTransferProvider?.dispose();
+        this.fileTransferProvider = provider;
+        this.enableClipboard = true;
+        return provider;
+    }
+
     mouseIn(event: MouseEvent) {
+        if (!this.session) return;
         this.syncModifier(event);
+        // Release any button the session thinks is held but the browser no longer reports,
+        // clearing stale state from buttons released outside the canvas (e.g. off-canvas mouseup).
+        const buttonsMap: [number, number][] = [
+            [1, 0], // left button
+            [2, 2], // right button
+            [4, 1], // middle button
+        ];
+        const releases = buttonsMap
+            .filter(([mask]) => (event.buttons & mask) === 0)
+            .map(([, buttonId]) => this.module.DeviceEvent.mouseButtonReleased(buttonId));
+        if (releases.length > 0) {
+            this.doTransactionFromDeviceEvents(releases);
+        }
     }
 
     mouseOut(_event: MouseEvent) {
+        this.releaseAllInputs();
+    }
+
+    focusLost() {
         this.releaseAllInputs();
     }
 
@@ -93,6 +147,7 @@ export class RemoteDesktopService {
     }
 
     shutdown() {
+        this.fileTransferProvider?.dispose();
         this.session?.shutdown();
     }
 
@@ -135,11 +190,15 @@ export class RemoteDesktopService {
         if (this.onRemoteClipboardChanged != null && this.enableClipboard) {
             sessionBuilder.remoteClipboardChangedCallback(this.onRemoteClipboardChanged);
         }
-        if (this.onRemoteReceivedFormatList != null && this.enableClipboard) {
-            sessionBuilder.remoteReceivedFormatListCallback(this.onRemoteReceivedFormatList);
-        }
         if (this.onForceClipboardUpdate != null && this.enableClipboard) {
             sessionBuilder.forceClipboardUpdateCallback(this.onForceClipboardUpdate);
+        }
+        // File transfer callbacks are protocol-specific and routed through
+        // the extension mechanism. The provider supplies the extensions.
+        if (this.fileTransferProvider != null && this.enableClipboard) {
+            for (const ext of this.fileTransferProvider.getBuilderExtensions()) {
+                sessionBuilder.extension(ext);
+            }
         }
         if (this.onCanvasResized != null) {
             sessionBuilder.canvasResizedCallback(this.onCanvasResized);
@@ -151,58 +210,33 @@ export class RemoteDesktopService {
             );
         }
 
-        const session = await sessionBuilder.connect().catch((err: IronError) => {
-            this.raiseSessionEvent({
-                type: SessionEventType.TERMINATED,
-                data: {
-                    backtrace: () => err.backtrace(),
-                    kind: () => err.kind() as number as IronErrorKind,
-                },
-            });
-            // The client must ignore this error and use session events for error handling.
-            throw new Error();
-        });
-
-        this.run(session);
-
-        loggingService.info('Session started.');
+        const session = await sessionBuilder.connect();
 
         this.session = session;
+        this.fileTransferProvider?.setSession(session);
 
         this.resizeObservable.publish({
             desktopSize: session.desktopSize(),
             sessionId: 0,
         });
-        this.raiseSessionEvent({
-            type: SessionEventType.STARTED,
-            data: 'Session started',
-        });
+
+        this.sessionStartedObservable.publish(null);
+
+        const run = async (): Promise<SessionTerminationInfo> => {
+            try {
+                loggingService.info('Starting the session.');
+                return await session.run();
+            } finally {
+                this.setVisibility(false);
+            }
+        };
 
         return {
             sessionId: 0,
             initialDesktopSize: session.desktopSize(),
             websocketPort: 0,
+            run,
         };
-    }
-
-    run(session: Session) {
-        session
-            .run()
-            .then((terminationInfo: SessionTerminationInfo) => {
-                this.setVisibility(false);
-                this.raiseSessionEvent({
-                    type: SessionEventType.TERMINATED,
-                    data: 'Session was terminated: ' + terminationInfo.reason() + '.',
-                });
-            })
-            .catch((err: IronError) => {
-                this.setVisibility(false);
-
-                this.raiseSessionEvent({
-                    type: SessionEventType.TERMINATED,
-                    data: 'Session was terminated with an error: ' + err.backtrace() + '.',
-                });
-            });
     }
 
     sendSpecialCombination(specialCombination: SpecialCombination): void {
@@ -213,13 +247,44 @@ export class RemoteDesktopService {
             case SpecialCombination.META:
                 this.sendMeta();
                 break;
+            case SpecialCombination.CTRL_C:
+                this.sendCtrlC();
+                break;
+            case SpecialCombination.CTRL_V:
+                this.sendCtrlV();
+                break;
+        }
+    }
+
+    rotation_unit_from_wheel_event(event: WheelEvent): RotationUnit {
+        switch (event.deltaMode) {
+            case event.DOM_DELTA_PIXEL:
+                return RotationUnit.Pixel;
+            case event.DOM_DELTA_LINE:
+                return RotationUnit.Line;
+            case event.DOM_DELTA_PAGE:
+                return RotationUnit.Page;
+            default:
+                return RotationUnit.Pixel;
         }
     }
 
     mouseWheel(event: WheelEvent) {
         const vertical = event.deltaY !== 0;
         const rotation = vertical ? event.deltaY : event.deltaX;
-        this.doTransactionFromDeviceEvents([this.module.DeviceEvent.wheelRotations(vertical, -rotation)]);
+        const rotation_unit = this.rotation_unit_from_wheel_event(event);
+
+        this.doTransactionFromDeviceEvents([
+            this.module.DeviceEvent.wheelRotations(vertical, -rotation, rotation_unit),
+        ]);
+    }
+
+    emitWarningEvent(data: string): void {
+        this.onWarningCallback?.(data);
+    }
+
+    emitClipboardRemoteUpdateEvent(): void {
+        this.onClipboardRemoteUpdate?.();
     }
 
     setVisibility(state: boolean) {
@@ -419,10 +484,6 @@ export class RemoteDesktopService {
         );
     }
 
-    private raiseSessionEvent(event: SessionEvent) {
-        this.sessionEventObservable.publish(event);
-    }
-
     private updateModifierKeyState(evt: KeyboardEvent) {
         const modKey: ModifierKey = ModifierKey[evt.code as keyof typeof ModifierKey];
 
@@ -460,6 +521,30 @@ export class RemoteDesktopService {
         this.doTransactionFromDeviceEvents([
             this.module.DeviceEvent.keyPressed(meta),
             this.module.DeviceEvent.keyReleased(meta),
+        ]);
+    }
+
+    private sendCtrlC() {
+        const ctrl = parseInt('0x001D', 16);
+        const c = parseInt('0x002E', 16);
+
+        this.doTransactionFromDeviceEvents([
+            this.module.DeviceEvent.keyPressed(ctrl),
+            this.module.DeviceEvent.keyPressed(c),
+            this.module.DeviceEvent.keyReleased(c),
+            this.module.DeviceEvent.keyReleased(ctrl),
+        ]);
+    }
+
+    private sendCtrlV() {
+        const ctrl = parseInt('0x001D', 16);
+        const v = parseInt('0x002F', 16);
+
+        this.doTransactionFromDeviceEvents([
+            this.module.DeviceEvent.keyPressed(ctrl),
+            this.module.DeviceEvent.keyPressed(v),
+            this.module.DeviceEvent.keyReleased(v),
+            this.module.DeviceEvent.keyReleased(ctrl),
         ]);
     }
 }

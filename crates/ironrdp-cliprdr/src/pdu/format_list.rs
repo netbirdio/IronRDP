@@ -1,11 +1,11 @@
 use std::borrow::Cow;
 
 use ironrdp_core::{
-    cast_int, ensure_size, invalid_field_err, Decode, DecodeResult, Encode, EncodeResult, IntoOwned, ReadCursor,
-    WriteCursor,
+    Decode, DecodeResult, Encode, EncodeResult, IntoOwned, ReadCursor, WriteCursor, cast_int, ensure_size,
+    invalid_field_err,
 };
-use ironrdp_pdu::utils::{read_string_from_cursor, to_utf16_bytes, write_string_to_cursor, CharacterSet};
-use ironrdp_pdu::{decode_err, impl_pdu_borrowing, impl_pdu_pod, PduResult};
+use ironrdp_pdu::utils::{CharacterSet, read_string_from_cursor, to_utf16_bytes, write_string_to_cursor};
+use ironrdp_pdu::{PduResult, decode_err, impl_pdu_borrowing, impl_pdu_pod};
 
 use crate::pdu::{ClipboardPduFlags, PartialHeader};
 
@@ -152,6 +152,14 @@ impl ClipboardFormatName {
 
     /// Special format defined by Windows to store HTML fragment in clipboard.
     pub const HTML: Self = Self::new_static("HTML Format");
+
+    /// `CFSTR_PREFERREDDROPEFFECT`: 4-byte little-endian `DROPEFFECT` value
+    /// (1 = DROPEFFECT_COPY, 2 = DROPEFFECT_MOVE). Conventionally placed on
+    /// the clipboard alongside [`Self::FILE_LIST`] to label the operation
+    /// as a copy. When present, Windows Explorer engages its shell
+    /// file-copy machinery on paste (with the native "Copying… items"
+    /// progress dialog) instead of doing a plain synchronous IStream read.
+    pub const PREFERRED_DROP_EFFECT: Self = Self::new_static("Preferred DropEffect");
 
     pub fn new(name: impl Into<Cow<'static, str>>) -> Self {
         Self(name.into())
@@ -449,7 +457,7 @@ impl<'de> Decode<'de> for FormatListResponse {
         match header.message_flags {
             ClipboardPduFlags::RESPONSE_OK => Ok(FormatListResponse::Ok),
             ClipboardPduFlags::RESPONSE_FAIL => Ok(FormatListResponse::Fail),
-            _ => Err(invalid_field_err!("msgFlags", "Invalid format list message flags")),
+            _ => Err(invalid_field_err!("msgFlags", "invalid format list message flags")),
         }
     }
 }

@@ -8,29 +8,34 @@ const IRONRDP_LOG: &str = "IRONRDP_LOG";
 
 #[diplomat::bridge]
 pub mod ffi {
-    use super::{setup_logging, INIT_LOG, IRONRDP_LOG_PATH};
+    use super::{INIT_LOG, IRONRDP_LOG_PATH, setup_logging};
 
     #[diplomat::opaque]
     pub struct Log;
 
     impl Log {
+        /// # Panics
+        ///
+        /// - Panics if log directory creation fails.
+        /// - Panics if tracing initialization fails.
+        // FIXME: We should return an error instead, because panicking at the FFI boundary is unsafe.
         pub fn init_with_env() {
             INIT_LOG.call_once(|| {
                 let log_file = std::env::var(IRONRDP_LOG_PATH).ok();
                 let log_file = log_file.as_deref();
-                setup_logging(log_file).expect("Failed to setup logging");
+                setup_logging(log_file).expect("failed to setup logging");
             });
         }
     }
 }
 
 fn setup_logging(log_file_path: Option<&str>) -> Result<(), Box<dyn Error>> {
-    use std::fs::{create_dir_all, OpenOptions};
+    use std::fs::{OpenOptions, create_dir_all};
     use std::path::PathBuf;
 
     use tracing::metadata::LevelFilter;
-    use tracing_subscriber::prelude::*;
     use tracing_subscriber::EnvFilter;
+    use tracing_subscriber::prelude::*;
 
     let env_filter = EnvFilter::builder()
         .with_default_directive(LevelFilter::WARN.into())

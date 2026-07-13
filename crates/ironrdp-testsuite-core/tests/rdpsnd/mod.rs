@@ -1,3 +1,6 @@
+mod client;
+mod server;
+
 use std::borrow::Cow;
 
 use ironrdp_rdpsnd::pdu;

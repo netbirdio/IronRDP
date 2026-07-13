@@ -31,14 +31,6 @@ public partial class ConnectionActivationStateFinalized: IDisposable
         }
     }
 
-    public ushort IoChannelId
-    {
-        get
-        {
-            return GetIoChannelId();
-        }
-    }
-
     public bool PointerSoftwareRendering
     {
         get
@@ -47,11 +39,11 @@ public partial class ConnectionActivationStateFinalized: IDisposable
         }
     }
 
-    public ushort UserChannelId
+    public uint ShareId
     {
         get
         {
-            return GetUserChannelId();
+            return GetShareId();
         }
     }
 
@@ -69,7 +61,7 @@ public partial class ConnectionActivationStateFinalized: IDisposable
         _inner = handle;
     }
 
-    public ushort GetIoChannelId()
+    public uint GetShareId()
     {
         unsafe
         {
@@ -77,20 +69,7 @@ public partial class ConnectionActivationStateFinalized: IDisposable
             {
                 throw new ObjectDisposedException("ConnectionActivationStateFinalized");
             }
-            ushort retVal = Raw.ConnectionActivationStateFinalized.GetIoChannelId(_inner);
-            return retVal;
-        }
-    }
-
-    public ushort GetUserChannelId()
-    {
-        unsafe
-        {
-            if (_inner == null)
-            {
-                throw new ObjectDisposedException("ConnectionActivationStateFinalized");
-            }
-            ushort retVal = Raw.ConnectionActivationStateFinalized.GetUserChannelId(_inner);
+            uint retVal = Raw.ConnectionActivationStateFinalized.GetShareId(_inner);
             return retVal;
         }
     }

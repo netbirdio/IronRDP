@@ -9,12 +9,14 @@ use anyhow::Context as _;
 use base64::Engine as _;
 use futures_channel::mpsc;
 use futures_util::io::{ReadHalf, WriteHalf};
-use futures_util::{select, AsyncWriteExt as _, FutureExt as _, StreamExt as _};
+use futures_util::{AsyncWriteExt as _, FutureExt as _, StreamExt as _, select};
 use gloo_net::websocket;
 use gloo_net::websocket::futures::WebSocket;
+use gloo_timers::future::IntervalStream;
 use iron_remote_desktop::{CursorStyle, DesktopSize, Extension, IronErrorKind};
-use ironrdp::cliprdr::backend::ClipboardMessage;
 use ironrdp::cliprdr::CliprdrClient;
+use ironrdp::cliprdr::backend::ClipboardMessage;
+use ironrdp::cliprdr::pdu::{FileContentsFlags, FileContentsRequest, FileContentsResponse, FileDescriptor};
 use ironrdp::connector::connection_activation::ConnectionActivationState;
 use ironrdp::connector::credssp::KerberosConfig;
 use ironrdp::connector::{self, ClientConnector, Credentials};
@@ -24,24 +26,28 @@ use ironrdp::graphics::image_processing::PixelFormat;
 use ironrdp::pdu::input::fast_path::FastPathInputEvent;
 use ironrdp::pdu::rdp::capability_sets::client_codecs_capabilities;
 use ironrdp::pdu::rdp::client_info::{PerformanceFlags, TimezoneInfo};
+use ironrdp::rdpdr::Rdpdr;
+use ironrdp::rdpdr::pdu::efs::{DEFAULT_PRINTER_DRIVER_NAME, MICROSOFT_PRINT_TO_PDF_DRIVER_NAME};
+use ironrdp::rdpsnd::client::{NoopRdpsndBackend, Rdpsnd};
 use ironrdp::session::image::DecodedImage;
-use ironrdp::session::{fast_path, ActiveStage, ActiveStageOutput, GracefulDisconnectReason};
+use ironrdp::session::{ActiveStageBuilder, ActiveStageOutput, GracefulDisconnectReason, fast_path};
 use ironrdp_core::WriteBuf;
-use ironrdp_futures::{single_sequence_step_read, FramedWrite};
+use ironrdp_futures::{FramedWrite, single_sequence_step_read};
 use rgb::AsPixels as _;
 use tap::prelude::*;
 use tracing::{debug, error, info, trace, warn};
-use wasm_bindgen::JsValue;
+use wasm_bindgen::{JsCast as _, JsValue};
 use wasm_bindgen_futures::spawn_local;
 use web_sys::HtmlCanvasElement;
 
 use crate::canvas::Canvas;
 use crate::clipboard;
-use crate::clipboard::{ClipboardData, WasmClipboard, WasmClipboardBackend, WasmClipboardBackendMessage};
+use crate::clipboard::{ClipboardData, FileMetadata, WasmClipboard, WasmClipboardBackend, WasmClipboardBackendMessage};
 use crate::error::IronError;
 use crate::image::extract_partial_image;
 use crate::input::InputTransaction;
 use crate::network_client::WasmNetworkClient;
+use crate::printer::{JsPrinterStreamCallbacks, WasmPrinter, WasmPrinterBackend, wasm_printer_pair};
 
 const DEFAULT_WIDTH: u16 = 1280;
 const DEFAULT_HEIGHT: u16 = 720;
@@ -65,12 +71,26 @@ struct SessionBuilderInner {
     set_cursor_style_callback: Option<js_sys::Function>,
     set_cursor_style_callback_context: Option<JsValue>,
     remote_clipboard_changed_callback: Option<js_sys::Function>,
-    remote_received_format_list_callback: Option<js_sys::Function>,
     force_clipboard_update_callback: Option<js_sys::Function>,
+    // File transfer callbacks
+    files_available_callback: Option<js_sys::Function>,
+    file_contents_request_callback: Option<js_sys::Function>,
+    file_contents_response_callback: Option<js_sys::Function>,
+    lock_callback: Option<js_sys::Function>,
+    unlock_callback: Option<js_sys::Function>,
+    locks_expired_callback: Option<js_sys::Function>,
+    format_list_response_callback: Option<js_sys::Function>,
+
+    // Setting printer stream callbacks activates the virtual printer.
+    invalid_print_job_stream_callbacks: bool,
+    print_job_stream_callbacks: Option<JsPrinterStreamCallbacks>,
+    printer_name: Option<String>,
+    printer_device_id: Option<u32>,
+    printer_driver_name: Option<String>,
 
     use_display_control: bool,
     enable_credssp: bool,
-    outbound_message_size_limit: Option<u32>,
+    outbound_message_size_limit: Option<usize>,
 }
 
 impl Default for SessionBuilderInner {
@@ -94,8 +114,20 @@ impl Default for SessionBuilderInner {
             set_cursor_style_callback: None,
             set_cursor_style_callback_context: None,
             remote_clipboard_changed_callback: None,
-            remote_received_format_list_callback: None,
             force_clipboard_update_callback: None,
+            files_available_callback: None,
+            file_contents_request_callback: None,
+            file_contents_response_callback: None,
+            lock_callback: None,
+            unlock_callback: None,
+            locks_expired_callback: None,
+            format_list_response_callback: None,
+
+            invalid_print_job_stream_callbacks: false,
+            print_job_stream_callbacks: None,
+            printer_name: None,
+            printer_device_id: None,
+            printer_driver_name: None,
 
             use_display_control: false,
             enable_credssp: true,
@@ -199,12 +231,6 @@ impl iron_remote_desktop::SessionBuilder for SessionBuilder {
     }
 
     /// Optional
-    fn remote_received_format_list_callback(&self, callback: js_sys::Function) -> Self {
-        self.0.borrow_mut().remote_received_format_list_callback = Some(callback);
-        self.clone()
-    }
-
-    /// Optional
     fn force_clipboard_update_callback(&self, callback: js_sys::Function) -> Self {
         self.0.borrow_mut().force_clipboard_update_callback = Some(callback);
         self.clone()
@@ -224,13 +250,73 @@ impl iron_remote_desktop::SessionBuilder for SessionBuilder {
             |enable_credssp: bool| { self.0.borrow_mut().enable_credssp = enable_credssp };
             |outbound_message_size_limit: f64| {
                 let limit = if outbound_message_size_limit >= 0.0 && outbound_message_size_limit <= f64::from(u32::MAX) {
-                    #[expect(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-                    { outbound_message_size_limit as u32 }
+                    #[expect(clippy::as_conversions, clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+                    { outbound_message_size_limit as usize }
                 } else {
                     warn!(outbound_message_size_limit, "Invalid outbound message size limit; fallback to unlimited");
                     0 // Fallback to no limit for invalid values.
                 };
                 self.0.borrow_mut().outbound_message_size_limit = if limit > 0 { Some(limit) } else { None };
+            };
+            // File transfer callbacks - protocol-specific, routed through extension()
+            // rather than dedicated trait methods to keep iron-remote-desktop protocol-agnostic.
+            |files_available_callback: JsValue| {
+                self.0.borrow_mut().files_available_callback = files_available_callback.dyn_into::<js_sys::Function>().ok();
+            };
+            |file_contents_request_callback: JsValue| {
+                self.0.borrow_mut().file_contents_request_callback = file_contents_request_callback.dyn_into::<js_sys::Function>().ok();
+            };
+            |file_contents_response_callback: JsValue| {
+                self.0.borrow_mut().file_contents_response_callback = file_contents_response_callback.dyn_into::<js_sys::Function>().ok();
+            };
+            |lock_callback: JsValue| {
+                self.0.borrow_mut().lock_callback = lock_callback.dyn_into::<js_sys::Function>().ok();
+            };
+            |unlock_callback: JsValue| {
+                self.0.borrow_mut().unlock_callback = unlock_callback.dyn_into::<js_sys::Function>().ok();
+            };
+            |locks_expired_callback: JsValue| {
+                self.0.borrow_mut().locks_expired_callback = locks_expired_callback.dyn_into::<js_sys::Function>().ok();
+            };
+            |format_list_response_callback: JsValue| {
+                self.0.borrow_mut().format_list_response_callback = format_list_response_callback.dyn_into::<js_sys::Function>().ok();
+            };
+            |print_job_stream_callbacks: JsValue| {
+                let mut inner = self.0.borrow_mut();
+                match parse_print_job_stream_callbacks(print_job_stream_callbacks) {
+                    Ok(callbacks) => {
+                        inner.invalid_print_job_stream_callbacks = false;
+                        inner.print_job_stream_callbacks = Some(callbacks);
+                    }
+                    Err(error) => {
+                        inner.invalid_print_job_stream_callbacks = true;
+                        inner.print_job_stream_callbacks = None;
+                        warn!(%error, "Invalid print_job_stream_callbacks; printer streaming requires onJobData and onJobComplete functions");
+                    }
+                }
+            };
+            |printer_name: String| {
+                let mut inner = self.0.borrow_mut();
+                inner.printer_name = if printer_name.is_empty() { None } else { Some(printer_name) };
+            };
+            |printer_device_id: f64| {
+                let id = if printer_device_id >= 0.0 && printer_device_id <= f64::from(u32::MAX) {
+                    #[expect(clippy::as_conversions, clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+                    { printer_device_id as u32 }
+                } else {
+                    warn!(printer_device_id, "Invalid printer_device_id; falling back to default");
+                    0
+                };
+                let mut inner = self.0.borrow_mut();
+                inner.printer_device_id = if id > 0 { Some(id) } else { None };
+            };
+            |printer_driver_name: String| {
+                let mut inner = self.0.borrow_mut();
+                inner.printer_driver_name = if printer_driver_name.is_empty() {
+                    None
+                } else {
+                    Some(printer_driver_name)
+                };
             };
         }
 
@@ -253,8 +339,19 @@ impl iron_remote_desktop::SessionBuilder for SessionBuilder {
             set_cursor_style_callback,
             set_cursor_style_callback_context,
             remote_clipboard_changed_callback,
-            remote_received_format_list_callback,
             force_clipboard_update_callback,
+            files_available_callback,
+            file_contents_request_callback,
+            file_contents_response_callback,
+            lock_callback,
+            unlock_callback,
+            locks_expired_callback,
+            format_list_response_callback,
+            invalid_print_job_stream_callbacks,
+            print_job_stream_callbacks,
+            printer_name,
+            printer_device_id,
+            printer_driver_name,
             outbound_message_size_limit,
         );
 
@@ -283,14 +380,25 @@ impl iron_remote_desktop::SessionBuilder for SessionBuilder {
                 .clone()
                 .context("set_cursor_style_callback_context missing")?;
             remote_clipboard_changed_callback = inner.remote_clipboard_changed_callback.clone();
-            remote_received_format_list_callback = inner.remote_received_format_list_callback.clone();
             force_clipboard_update_callback = inner.force_clipboard_update_callback.clone();
+            files_available_callback = inner.files_available_callback.clone();
+            file_contents_request_callback = inner.file_contents_request_callback.clone();
+            file_contents_response_callback = inner.file_contents_response_callback.clone();
+            lock_callback = inner.lock_callback.clone();
+            unlock_callback = inner.unlock_callback.clone();
+            locks_expired_callback = inner.locks_expired_callback.clone();
+            format_list_response_callback = inner.format_list_response_callback.clone();
+            invalid_print_job_stream_callbacks = inner.invalid_print_job_stream_callbacks;
+            print_job_stream_callbacks = inner.print_job_stream_callbacks.clone();
+            printer_name = inner.printer_name.clone();
+            printer_device_id = inner.printer_device_id;
+            printer_driver_name = inner.printer_driver_name.clone();
             outbound_message_size_limit = inner.outbound_message_size_limit;
         }
 
         info!("Connect to RDP host");
 
-        let mut config = build_config(username, password, server_domain, client_name, desktop_size);
+        let mut config = build_config(username, password, server_domain, client_name.clone(), desktop_size);
 
         let enable_credssp = self.0.borrow().enable_credssp;
         config.enable_credssp = enable_credssp;
@@ -302,11 +410,41 @@ impl iron_remote_desktop::SessionBuilder for SessionBuilder {
                 clipboard::WasmClipboardMessageProxy::new(input_events_tx.clone()),
                 clipboard::JsClipboardCallbacks {
                     on_remote_clipboard_changed: callback,
-                    on_remote_received_format_list: remote_received_format_list_callback,
                     on_force_clipboard_update: force_clipboard_update_callback,
+                    on_files_available: files_available_callback,
+                    on_file_contents_request: file_contents_request_callback,
+                    on_file_contents_response: file_contents_response_callback,
+                    on_lock: lock_callback,
+                    on_unlock: unlock_callback,
+                    on_locks_expired: locks_expired_callback,
+                    on_format_list_response: format_list_response_callback,
                 },
             )
         });
+
+        if invalid_print_job_stream_callbacks {
+            return Err(IronError::from(anyhow::anyhow!(
+                "printer redirection requires valid print_job_stream_callbacks"
+            )));
+        }
+
+        // Build the virtual-printer pair when JS printer callbacks were
+        // registered via extension(). Backend is Send (holds the mpsc proxy
+        // only) and goes into the SVC processor below; the front-end
+        // `WasmPrinter` owns the JS callbacks and lives on `Session`.
+        let (printer_backend, printer) = match print_job_stream_callbacks {
+            Some(callbacks) => {
+                let (backend, printer) = wasm_printer_pair(input_events_tx.clone(), callbacks);
+                (Some(backend), Some(printer))
+            }
+            None => (None, None),
+        };
+
+        // Default to 2 to avoid a potential collision if drive redirection is
+        // enabled in the same session.
+        let printer_device_id = printer_device_id.unwrap_or(2);
+        let printer_name = printer_name.unwrap_or_else(|| "IronRDP Virtual Printer".to_owned());
+        let printer_driver_name = printer_driver_name.unwrap_or_else(default_printer_driver_name);
 
         let ws = WebSocket::open(&proxy_address).context("couldn't open WebSocket")?;
 
@@ -344,6 +482,11 @@ impl iron_remote_desktop::SessionBuilder for SessionBuilder {
             pcb,
             kdc_proxy_url,
             clipboard_backend: clipboard.as_ref().map(|clip| clip.backend()),
+            printer_backend,
+            printer_device_id,
+            printer_name,
+            printer_driver_name,
+            computer_name: client_name.clone(),
             use_display_control,
         })
         .await?;
@@ -370,6 +513,7 @@ impl iron_remote_desktop::SessionBuilder for SessionBuilder {
             rdp_reader: RefCell::new(Some(rdp_reader)),
             connection_result: RefCell::new(Some(connection_result)),
             clipboard: RefCell::new(Some(clipboard)),
+            printer: RefCell::new(Some(printer)),
         })
     }
 }
@@ -380,6 +524,9 @@ pub(crate) type FastPathInputEvents = smallvec::SmallVec<[FastPathInputEvent; 2]
 pub(crate) enum RdpInputEvent {
     Cliprdr(ClipboardMessage),
     ClipboardBackend(WasmClipboardBackendMessage),
+    /// Printer backend → event loop: a print job finished and its bytes are
+    /// ready for delivery to JS. See [`crate::printer::PrinterBackendMessage`].
+    Printer(crate::printer::PrinterBackendMessage),
     FastPath(FastPathInputEvents),
     Resize {
         width: u32,
@@ -415,6 +562,7 @@ pub(crate) struct Session {
     connection_result: RefCell<Option<connector::ConnectionResult>>,
     rdp_reader: RefCell<Option<ReadHalf<WebSocket>>>,
     clipboard: RefCell<Option<Option<WasmClipboard>>>,
+    printer: RefCell<Option<Option<WasmPrinter>>>,
 }
 
 impl Session {
@@ -483,17 +631,19 @@ impl iron_remote_desktop::Session for Session {
             .expect("run called only once");
 
         let mut clipboard = self.clipboard.borrow_mut().take().expect("run called only once");
+        let mut wasm_printer = self.printer.borrow_mut().take().expect("run called only once");
 
         let mut framed = ironrdp_futures::LocalFuturesFramed::new(rdp_reader);
 
         debug!("Initialize canvas");
 
-        let mut gui = Canvas::new(
-            self.render_canvas.clone(),
-            u32::from(connection_result.desktop_size.width),
-            u32::from(connection_result.desktop_size.height),
-        )
-        .context("canvas initialization")?;
+        let desktop_width =
+            NonZeroU32::new(u32::from(connection_result.desktop_size.width)).context("desktop width is zero")?;
+        let desktop_height =
+            NonZeroU32::new(u32::from(connection_result.desktop_size.height)).context("desktop height is zero")?;
+
+        let mut gui =
+            Canvas::new(self.render_canvas.clone(), desktop_width, desktop_height).context("canvas initialization")?;
 
         debug!("Canvas initialized");
 
@@ -507,7 +657,26 @@ impl iron_remote_desktop::Session for Session {
 
         let mut requested_resize = None;
 
-        let mut active_stage = ActiveStage::new(connection_result);
+        // Reused across frames so per-region extraction doesn't allocate on every draw.
+        let mut draw_buffer = WriteBuf::new();
+
+        // We retain the factory to drive the Deactivation-Reactivation Sequence locally.
+        let activation_factory = connection_result.activation_factory;
+
+        let mut active_stage = ActiveStageBuilder {
+            static_channels: connection_result.static_channels,
+            user_channel_id: connection_result.user_channel_id,
+            io_channel_id: connection_result.io_channel_id,
+            message_channel_id: connection_result.message_channel_id,
+            share_id: connection_result.share_id,
+            compression_type: connection_result.compression_type,
+            enable_server_pointer: connection_result.enable_server_pointer,
+            pointer_software_rendering: connection_result.pointer_software_rendering,
+        }
+        .build();
+
+        // Timer interval for driving clipboard lock timeouts (5 second interval)
+        let mut cleanup_interval = IntervalStream::new(5_000).fuse();
 
         let disconnect_reason = 'outer: loop {
             let outputs = select! {
@@ -522,22 +691,34 @@ impl iron_remote_desktop::Session for Session {
 
                     match event {
                         RdpInputEvent::Cliprdr(message) => {
-                            if let Some(cliprdr) = active_stage.get_svc_processor::<CliprdrClient>() {
+                            if let Some(cliprdr) = active_stage.get_svc_processor_mut::<CliprdrClient>() {
                                 if let Some(svc_messages) = match message {
                                     ClipboardMessage::SendInitiateCopy(formats) => Some(
                                         cliprdr.initiate_copy(&formats)
-                                            .context("CLIPRDR initiate copy")?
+                                            .context("cliprdr initiate copy")?
+                                    ),
+                                    ClipboardMessage::SendInitiateFileCopy(files) => Some(
+                                        cliprdr.initiate_file_copy(files)
+                                            .context("cliprdr initiate file copy")?
                                     ),
                                     ClipboardMessage::SendFormatData(response) => Some(
                                         cliprdr.submit_format_data(response)
-                                            .context("CLIPRDR submit format data")?
+                                            .context("cliprdr submit format data")?
                                     ),
                                     ClipboardMessage::SendInitiatePaste(format) => Some(
                                         cliprdr.initiate_paste(format)
-                                            .context("CLIPRDR initiate paste")?
+                                            .context("cliprdr initiate paste")?
+                                    ),
+                                    ClipboardMessage::SendFileContentsRequest(request) => Some(
+                                        cliprdr.request_file_contents(request)
+                                            .context("cliprdr request file contents")?
+                                    ),
+                                    ClipboardMessage::SendFileContentsResponse(response) => Some(
+                                        cliprdr.submit_file_contents(response)
+                                            .context("cliprdr submit file contents")?
                                     ),
                                     ClipboardMessage::Error(e) => {
-                                        error!("Clipboard backend error: {}", e);
+                                        error!(error = %e, "Clipboard backend error");
                                         None
                                     }
                                 } {
@@ -554,11 +735,96 @@ impl iron_remote_desktop::Session for Session {
                             }
                         }
                         RdpInputEvent::ClipboardBackend(event) => {
-                            if let Some(clipboard) = &mut clipboard {
-                                clipboard.process_event(event)?;
+                            use crate::clipboard::WasmClipboardBackendMessage;
+
+                            // Handle messages that need direct cliprdr access
+                            match event {
+                                WasmClipboardBackendMessage::FileContentsRequestSend { stream_id, index, flags, position, size, clip_data_id } => {
+                                    if let Some(cliprdr) = active_stage.get_svc_processor_mut::<CliprdrClient>() {
+                                        let request = FileContentsRequest {
+                                            stream_id,
+                                            index,
+                                            flags,
+                                            position,
+                                            requested_size: size,
+                                            data_id: clip_data_id,
+                                        };
+                                        match cliprdr.request_file_contents(request) {
+                                            Ok(svc_messages) => {
+                                                let frame = active_stage.process_svc_processor_messages(svc_messages)?;
+                                                vec![ActiveStageOutput::ResponseFrame(frame)]
+                                            }
+                                            Err(e) => {
+                                                error!(error = %e, "File contents request failed");
+                                                Vec::new()
+                                            }
+                                        }
+                                    } else {
+                                        warn!("Request file contents received, but Cliprdr is not available");
+                                        Vec::new()
+                                    }
+                                }
+                                WasmClipboardBackendMessage::FileContentsResponseSend { stream_id, is_error, data } => {
+                                    if let Some(cliprdr) = active_stage.get_svc_processor_mut::<CliprdrClient>() {
+                                        let response = if is_error {
+                                            FileContentsResponse::new_error(stream_id)
+                                        } else {
+                                            FileContentsResponse::new_data_response(stream_id, data)
+                                        };
+                                        match cliprdr.submit_file_contents(response) {
+                                            Ok(svc_messages) => {
+                                                let frame = active_stage.process_svc_processor_messages(svc_messages)?;
+                                                vec![ActiveStageOutput::ResponseFrame(frame)]
+                                            }
+                                            Err(e) => {
+                                                error!(error = %e, "File contents submit failed");
+                                                Vec::new()
+                                            }
+                                        }
+                                    } else {
+                                        warn!("Submit file contents received, but Cliprdr is not available");
+                                        Vec::new()
+                                    }
+                                }
+                                WasmClipboardBackendMessage::InitiateFileCopy { files } => {
+                                    if let Some(cliprdr) = active_stage.get_svc_processor_mut::<CliprdrClient>() {
+                                        // Convert FileMetadata to FileDescriptor using the
+                                        // validated conversion that checks name length/emptiness
+                                        // and sets proper file attributes.
+                                        let file_descriptors: Vec<FileDescriptor> = files
+                                            .into_iter()
+                                            .filter_map(|f| match f.to_file_descriptor() {
+                                                Ok(desc) => Some(desc),
+                                                Err(e) => {
+                                                    warn!(error = format!("{e:#}"), "Skipping file with invalid metadata");
+                                                    None
+                                                }
+                                            })
+                                            .collect();
+
+                                        match cliprdr.initiate_file_copy(file_descriptors) {
+                                            Ok(svc_messages) => {
+                                                let frame = active_stage.process_svc_processor_messages(svc_messages)?;
+                                                vec![ActiveStageOutput::ResponseFrame(frame)]
+                                            }
+                                            Err(e) => {
+                                                error!(error = %e, "Initiate file copy failed");
+                                                Vec::new()
+                                            }
+                                        }
+                                    } else {
+                                        warn!("Initiate file copy received, but Cliprdr is not available");
+                                        Vec::new()
+                                    }
+                                }
+                                // All other messages are forwarded to clipboard backend
+                                other => {
+                                    if let Some(clipboard) = &mut clipboard {
+                                        clipboard.process_event(other)?;
+                                    }
+                                    Vec::new()
+                                }
                             }
-                            // No RDP output frames for backend event processing
-                            Vec::new()
                         }
                         RdpInputEvent::FastPath(events) => {
                             active_stage.process_fastpath_input(&mut image, &events)
@@ -570,17 +836,53 @@ impl iron_remote_desktop::Session for Session {
                                 warn!("Resize event ignored: width or height is zero");
                                 Vec::new()
                             } else if let Some(response_frame) = active_stage.encode_resize(width, height, scale_factor, physical_size) {
-                                requested_resize = Some((NonZeroU32::new(width).unwrap(), NonZeroU32::new(height).unwrap()));
+                                let width = NonZeroU32::new(width).expect("width is guaranteed to be non-zero due to the prior check");
+                                let height = NonZeroU32::new(height).expect("height is guaranteed to be non-zero due to the prior check");
+
+                                requested_resize = Some((width, height));
                                 vec![ActiveStageOutput::ResponseFrame(response_frame?)]
                             } else {
                                 debug!("Resize event ignored");
                                 Vec::new()
                             }
                         },
+                        RdpInputEvent::Printer(message) => {
+                            // The printer backend lives inside the Rdpdr SVC
+                            // processor (Send-only); the front-end
+                            // `WasmPrinter` owns the JS callback (!Send) and
+                            // lives here. Just forward the message.
+                            if let Some(ref mut wasm_printer) = wasm_printer {
+                                wasm_printer.process_message(message);
+                            } else {
+                                warn!("Printer event received, but no printer is configured");
+                            }
+                            Vec::new()
+                        }
                         RdpInputEvent::TerminateSession => {
                             active_stage.graceful_shutdown()
                                 .context("graceful shutdown")?
                         }
+                    }
+                }
+                _ = cleanup_interval.next() => {
+                    // Drive clipboard lock timeout cleanup
+                    if let Some(cliprdr) = active_stage.get_svc_processor_mut::<CliprdrClient>() {
+                        match cliprdr.drive_timeouts() {
+                            Ok(svc_messages) => {
+                                let frame = active_stage.process_svc_processor_messages(svc_messages)?;
+                                if !frame.is_empty() {
+                                    vec![ActiveStageOutput::ResponseFrame(frame)]
+                                } else {
+                                    Vec::new()
+                                }
+                            }
+                            Err(e) => {
+                                warn!(error = %e, "Clipboard timeout cleanup failed");
+                                Vec::new()
+                            }
+                        }
+                    } else {
+                        Vec::new()
                     }
                 }
             };
@@ -593,9 +895,10 @@ impl iron_remote_desktop::Session for Session {
                             .context("Send frame to writer task")?;
                     }
                     ActiveStageOutput::GraphicsUpdate(region) => {
-                        // PERF: some copies and conversion could be optimized
-                        let (region, buffer) = extract_partial_image(&image, region);
-                        gui.draw(&buffer, region).context("draw updated region")?;
+                        let region = extract_partial_image(&image, region, &mut draw_buffer);
+                        gui.draw(draw_buffer.filled_mut(), region)
+                            .context("draw updated region")?;
+                        draw_buffer.clear();
                     }
                     ActiveStageOutput::PointerDefault => {
                         self.set_cursor_style(CursorStyle::Default)?;
@@ -683,7 +986,7 @@ impl iron_remote_desktop::Session for Session {
                             encoder.set_compression(png::Compression::Fast);
                             let mut writer = encoder.write_header().context("PNG encoder header write failed")?;
                             writer
-                                .write_image_data(rgba_buffer.as_ref())
+                                .write_image_data(&rgba_buffer)
                                 .context("failed to encode pointer PNG")?;
                         }
 
@@ -697,7 +1000,7 @@ impl iron_remote_desktop::Session for Session {
                             hotspot_y,
                         })?;
                     }
-                    ActiveStageOutput::DeactivateAll(mut box_connection_activation) => {
+                    ActiveStageOutput::DeactivateAll => {
                         // Execute the Deactivation-Reactivation Sequence:
                         // https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpbcgr/dfc234ce-481a-4674-9a5d-2a7bafb14432
                         debug!("Received Server Deactivate All PDU, executing Deactivation-Reactivation Sequence");
@@ -705,17 +1008,15 @@ impl iron_remote_desktop::Session for Session {
                         // We need to perform resize after receiving the Deactivate All PDU, because there may be frames
                         // with the previous dimensions arriving between the resize request and this message.
                         if let Some((width, height)) = requested_resize {
-                            self.render_canvas.set_width(width.get());
-                            self.render_canvas.set_height(height.get());
                             gui.resize(width, height);
                             requested_resize = None;
                         }
 
+                        let mut connection_activation = activation_factory.create();
                         let mut buf = WriteBuf::new();
                         'activation_seq: loop {
                             let written =
-                                single_sequence_step_read(&mut framed, &mut *box_connection_activation, &mut buf)
-                                    .await?;
+                                single_sequence_step_read(&mut framed, &mut connection_activation, &mut buf).await?;
 
                             if written.size().is_some() {
                                 self.writer_tx
@@ -724,12 +1025,11 @@ impl iron_remote_desktop::Session for Session {
                             }
 
                             if let ConnectionActivationState::Finalized {
-                                io_channel_id,
-                                user_channel_id,
                                 desktop_size,
+                                share_id,
                                 enable_server_pointer,
                                 pointer_software_rendering,
-                            } = box_connection_activation.state
+                            } = connection_activation.connection_activation_state()
                             {
                                 debug!("Deactivation-Reactivation Sequence completed");
                                 image = DecodedImage::new(PixelFormat::RgbA32, desktop_size.width, desktop_size.height);
@@ -737,17 +1037,30 @@ impl iron_remote_desktop::Session for Session {
                                 // io/user channel ids.
                                 active_stage.set_fastpath_processor(
                                     fast_path::ProcessorBuilder {
-                                        io_channel_id,
-                                        user_channel_id,
+                                        io_channel_id: connection_activation.io_channel_id(),
+                                        user_channel_id: connection_activation.user_channel_id(),
+                                        share_id,
                                         enable_server_pointer,
                                         pointer_software_rendering,
+                                        bulk_decompressor: None,
                                     }
                                     .build(),
                                 );
+                                active_stage.set_share_id(share_id);
                                 active_stage.set_enable_server_pointer(enable_server_pointer);
                                 break 'activation_seq;
                             }
                         }
+                    }
+                    ActiveStageOutput::MultitransportRequest(pdu) => {
+                        debug!(
+                            request_id = pdu.request_id,
+                            requested_protocol = ?pdu.requested_protocol,
+                            "Multitransport request received (UDP transport not implemented)"
+                        );
+                    }
+                    ActiveStageOutput::AutoDetect(request) => {
+                        debug!(?request, "Auto-detect");
                     }
                     ActiveStageOutput::Terminate(reason) => break 'outer reason,
                 }
@@ -788,7 +1101,7 @@ impl iron_remote_desktop::Session for Session {
         use ironrdp::pdu::input::fast_path::FastPathInput;
 
         let event = ironrdp::input::synchronize_event(scroll_lock, num_lock, caps_lock, kana_lock);
-        let fastpath_input = FastPathInput(vec![event]);
+        let fastpath_input = FastPathInput::single(event);
 
         let frame = ironrdp::core::encode_vec(&fastpath_input).context("FastPathInput encoding")?;
 
@@ -807,12 +1120,12 @@ impl iron_remote_desktop::Session for Session {
         Ok(())
     }
 
-    async fn on_clipboard_paste(&self, content: Self::ClipboardData) -> Result<(), Self::Error> {
+    async fn on_clipboard_paste(&self, content: &Self::ClipboardData) -> Result<(), Self::Error> {
         self.input_events_tx
             .unbounded_send(RdpInputEvent::ClipboardBackend(
-                WasmClipboardBackendMessage::LocalClipboardChanged(content),
+                WasmClipboardBackendMessage::LocalClipboardChanged(content.clone()),
             ))
-            .context("Send clipboard backend event")?;
+            .context("send clipboard backend event")?;
 
         Ok(())
     }
@@ -825,14 +1138,18 @@ impl iron_remote_desktop::Session for Session {
         physical_width: Option<u32>,
         physical_height: Option<u32>,
     ) {
-        self.input_events_tx
+        if self
+            .input_events_tx
             .unbounded_send(RdpInputEvent::Resize {
                 width,
                 height,
                 scale_factor,
                 physical_size: physical_width.and_then(|width| physical_height.map(|height| (width, height))),
             })
-            .expect("send resize event to writer task");
+            .is_err()
+        {
+            warn!("Failed to send resize event, receiver is closed");
+        }
     }
 
     fn supports_unicode_keyboard_shortcuts(&self) -> bool {
@@ -842,11 +1159,248 @@ impl iron_remote_desktop::Session for Session {
     }
 
     fn invoke_extension(&self, ext: Extension) -> Result<JsValue, Self::Error> {
+        // File transfer operations are protocol-specific (RDPECLIP) and routed
+        // through invoke_extension rather than dedicated Session trait methods
+        // to keep the iron-remote-desktop trait surface protocol-agnostic.
+        iron_remote_desktop::extension_match! {
+            match ext;
+            |request_file_contents: JsValue| {
+                let obj = into_object(request_file_contents)?;
+                let stream_id = get_u32(&obj, "stream_id")?;
+                let file_index = get_i32(&obj, "file_index")?;
+                let flags = get_u32(&obj, "flags")?;
+                let position = get_u64(&obj, "position")?;
+                let size = get_u32(&obj, "size")?;
+                let clip_data_id = get_u32_opt(&obj, "clip_data_id")?;
+
+                self.input_events_tx
+                    .unbounded_send(RdpInputEvent::ClipboardBackend(
+                        WasmClipboardBackendMessage::FileContentsRequestSend {
+                            stream_id,
+                            index: file_index,
+                            flags: FileContentsFlags::from_bits_truncate(flags),
+                            position,
+                            size,
+                            clip_data_id,
+                        },
+                    ))
+                    .context("send file contents request")
+                    .map_err(IronError::from)?;
+
+                return Ok(JsValue::NULL);
+            };
+            |submit_file_contents: JsValue| {
+                let obj = into_object(submit_file_contents)?;
+                let stream_id = get_u32(&obj, "stream_id")?;
+                let is_error = get_bool(&obj, "is_error")?;
+                let data_val = js_sys::Reflect::get(&obj, &JsValue::from_str("data"))
+                    .map_err(|e| IronError::from(anyhow::anyhow!("get property `data`: {e:?}")))?;
+                let data = js_sys::Uint8Array::new(&data_val).to_vec();
+
+                self.input_events_tx
+                    .unbounded_send(RdpInputEvent::ClipboardBackend(
+                        WasmClipboardBackendMessage::FileContentsResponseSend {
+                            stream_id,
+                            is_error,
+                            data,
+                        },
+                    ))
+                    .context("send file contents response")
+                    .map_err(IronError::from)?;
+
+                return Ok(JsValue::NULL);
+            };
+            |initiate_file_copy: JsValue| {
+                let file_list = parse_file_metadata_array(initiate_file_copy)?;
+
+                self.input_events_tx
+                    .unbounded_send(RdpInputEvent::ClipboardBackend(
+                        WasmClipboardBackendMessage::InitiateFileCopy { files: file_list },
+                    ))
+                    .context("send initiate file copy")
+                    .map_err(IronError::from)?;
+
+                return Ok(JsValue::NULL);
+            };
+        }
+
         Err(
             IronError::from(anyhow::Error::msg(format!("unknown extension: {}", ext.ident())))
                 .with_kind(IronErrorKind::General),
         )
     }
+}
+
+fn into_object(val: JsValue) -> Result<js_sys::Object, IronError> {
+    val.dyn_into::<js_sys::Object>()
+        .map_err(|_| anyhow::anyhow!("expected object").into())
+}
+
+fn get_u32(obj: &js_sys::Object, key: &str) -> Result<u32, IronError> {
+    let val = js_sys::Reflect::get(obj, &JsValue::from_str(key))
+        .map_err(|e| anyhow::anyhow!("get property `{key}`: {e:?}"))?;
+    let f = val
+        .as_f64()
+        .with_context(|| format!("invalid type for property `{key}`"))?;
+    Ok(f64_to_u32_saturating_cast(f))
+}
+
+fn get_i32(obj: &js_sys::Object, key: &str) -> Result<i32, IronError> {
+    let val = js_sys::Reflect::get(obj, &JsValue::from_str(key))
+        .map_err(|e| anyhow::anyhow!("get property `{key}`: {e:?}"))?;
+    let f = val
+        .as_f64()
+        .with_context(|| format!("invalid type for property `{key}`"))?;
+    Ok(f64_to_i32_saturating_cast(f))
+}
+
+fn get_u64(obj: &js_sys::Object, key: &str) -> Result<u64, IronError> {
+    let val = js_sys::Reflect::get(obj, &JsValue::from_str(key))
+        .map_err(|e| anyhow::anyhow!("get property `{key}`: {e:?}"))?;
+    let f = val
+        .as_f64()
+        .with_context(|| format!("invalid type for property `{key}`"))?;
+    // Validate integer precision before casting
+    const MAX_SAFE_INTEGER: f64 = 9_007_199_254_740_991.0;
+    if !f.is_finite() || f < 0.0 || f.fract() != 0.0 || f > MAX_SAFE_INTEGER {
+        return Err(anyhow::anyhow!(
+            "property `{key}` must be a finite non-negative integer <= Number.MAX_SAFE_INTEGER (got: {f})"
+        )
+        .into());
+    }
+    #[expect(clippy::as_conversions, clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    Ok(f as u64)
+}
+
+fn get_bool(obj: &js_sys::Object, key: &str) -> Result<bool, IronError> {
+    let val = js_sys::Reflect::get(obj, &JsValue::from_str(key))
+        .map_err(|e| anyhow::anyhow!("get property `{key}`: {e:?}"))?;
+    val.as_bool()
+        .with_context(|| format!("invalid type for property `{key}`"))
+        .map_err(Into::into)
+}
+
+fn get_u32_opt(obj: &js_sys::Object, key: &str) -> Result<Option<u32>, IronError> {
+    let val = js_sys::Reflect::get(obj, &JsValue::from_str(key))
+        .map_err(|e| anyhow::anyhow!("get property `{key}`: {e:?}"))?;
+    if val.is_undefined() || val.is_null() {
+        return Ok(None);
+    }
+    let f = val
+        .as_f64()
+        .with_context(|| format!("invalid type for property `{key}`"))?;
+    Ok(Some(f64_to_u32_saturating_cast(f)))
+}
+
+fn parse_print_job_stream_callbacks(callbacks: JsValue) -> anyhow::Result<JsPrinterStreamCallbacks> {
+    let callbacks = callbacks
+        .dyn_into::<js_sys::Object>()
+        .map_err(|_| anyhow::anyhow!("expected object"))?;
+
+    Ok(JsPrinterStreamCallbacks {
+        on_job_start: get_optional_function(&callbacks, "onJobStart")?,
+        on_job_data: get_required_function(&callbacks, "onJobData")?,
+        on_job_complete: get_required_function(&callbacks, "onJobComplete")?,
+        on_job_error: get_optional_function(&callbacks, "onJobError")?,
+    })
+}
+
+fn get_required_function(obj: &js_sys::Object, key: &str) -> anyhow::Result<js_sys::Function> {
+    get_optional_function(obj, key)?.with_context(|| format!("missing function `{key}`"))
+}
+
+fn get_optional_function(obj: &js_sys::Object, key: &str) -> anyhow::Result<Option<js_sys::Function>> {
+    let val = js_sys::Reflect::get(obj, &JsValue::from_str(key))
+        .map_err(|e| anyhow::anyhow!("get property `{key}`: {e:?}"))?;
+
+    if val.is_undefined() || val.is_null() {
+        return Ok(None);
+    }
+
+    val.dyn_into::<js_sys::Function>()
+        .map(Some)
+        .map_err(|_| anyhow::anyhow!("property `{key}` must be a function"))
+}
+
+#[expect(clippy::as_conversions, clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+fn f64_to_u32_saturating_cast(f: f64) -> u32 {
+    f.clamp(0.0, f64::from(u32::MAX)) as u32
+}
+
+#[expect(clippy::as_conversions, clippy::cast_possible_truncation)]
+fn f64_to_i32_saturating_cast(f: f64) -> i32 {
+    f.clamp(f64::from(i32::MIN), f64::from(i32::MAX)) as i32
+}
+
+/// Parse a JsValue (expected to be a JS array of file metadata objects)
+/// into a `Vec<FileMetadata>`.
+fn parse_file_metadata_array(files: JsValue) -> Result<Vec<FileMetadata>, IronError> {
+    let js_array = js_sys::Array::from(&files);
+    #[expect(
+        clippy::as_conversions,
+        reason = "JavaScript array length is u32, safe to convert to usize"
+    )]
+    let mut file_list = Vec::with_capacity(js_array.length() as usize);
+
+    for i in 0..js_array.length() {
+        let file_obj = js_array.get(i);
+        let name = js_sys::Reflect::get(&file_obj, &JsValue::from_str("name"))
+            .ok()
+            .and_then(|v| v.as_string())
+            .context("file name is required")?;
+        let size_f64 = js_sys::Reflect::get(&file_obj, &JsValue::from_str("size"))
+            .ok()
+            .and_then(|v| v.as_f64())
+            .context("file size is required")?;
+        // JS numbers are f64; reject fractional or out-of-safe-integer-range values
+        // to avoid silent truncation when casting to u64
+        const MAX_SAFE_INTEGER: f64 = 9_007_199_254_740_991.0;
+        if !size_f64.is_finite() || size_f64 < 0.0 || size_f64.fract() != 0.0 || size_f64 > MAX_SAFE_INTEGER {
+            return Err(anyhow::anyhow!(
+                "file size must be a finite non-negative integer <= Number.MAX_SAFE_INTEGER (got: {size_f64})"
+            )
+            .into());
+        }
+        #[expect(clippy::as_conversions, clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        let size = size_f64 as u64;
+
+        let last_modified_f64 = js_sys::Reflect::get(&file_obj, &JsValue::from_str("lastModified"))
+            .ok()
+            .and_then(|v| v.as_f64())
+            .unwrap_or(0.0);
+        // Store as JS timestamp (ms since Unix epoch). FileMetadata::to_file_descriptor()
+        // handles the conversion to Windows FILETIME for the wire format.
+        const MAX_SAFE_TS: f64 = 9_007_199_254_740_991.0;
+        #[expect(clippy::as_conversions, clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        let last_modified = if last_modified_f64.is_finite()
+            && (0.0..=MAX_SAFE_TS).contains(&last_modified_f64)
+            && last_modified_f64.fract() == 0.0
+        {
+            last_modified_f64 as u64
+        } else {
+            0
+        };
+
+        let path = js_sys::Reflect::get(&file_obj, &JsValue::from_str("path"))
+            .ok()
+            .and_then(|v| v.as_string())
+            .filter(|s| !s.is_empty());
+
+        let is_directory = js_sys::Reflect::get(&file_obj, &JsValue::from_str("isDirectory"))
+            .ok()
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+
+        file_list.push(FileMetadata {
+            name,
+            path,
+            size,
+            last_modified,
+            is_directory,
+        });
+    }
+
+    Ok(file_list)
 }
 
 fn build_config(
@@ -875,49 +1429,55 @@ fn build_config(
         bitmap: Some(connector::BitmapConfig {
             color_depth: 16,
             lossy_compression: true,
-            codecs: client_codecs_capabilities(&[]).unwrap(),
+            codecs: client_codecs_capabilities(&[]).expect("can't panic for &[]"),
         }),
-        #[expect(clippy::arithmetic_side_effects)] // fine unless we end up with an insanely big version
+        #[expect(
+            clippy::arithmetic_side_effects,
+            reason = "fine unless we end up with an insanely big version"
+        )]
         client_build: semver::Version::parse(env!("CARGO_PKG_VERSION"))
-            .map(|version| version.major * 100 + version.minor * 10 + version.patch)
-            .unwrap_or(0)
+            .map_or(0, |version| version.major * 100 + version.minor * 10 + version.patch)
             .pipe(u32::try_from)
-            .unwrap(),
+            .expect("fine until major ~42949672"),
         client_name,
         // NOTE: hardcode this value like in freerdp
         // https://github.com/FreeRDP/FreeRDP/blob/4e24b966c86fdf494a782f0dfcfc43a057a2ea60/libfreerdp/core/settings.c#LL49C34-L49C70
         client_dir: "C:\\Windows\\System32\\mstscax.dll".to_owned(),
         platform: ironrdp::pdu::rdp::capability_sets::MajorPlatformType::UNSPECIFIED,
+        compression_type: None,
         enable_server_pointer: false,
         autologon: false,
         enable_audio_playback: false,
         request_data: None,
         pointer_software_rendering: false,
+        multitransport_flags: None,
         performance_flags: PerformanceFlags::default(),
         desktop_scale_factor: 0,
         hardware_id: None,
         license_cache: None,
         timezone_info: TimezoneInfo::default(),
+        alternate_shell: String::new(),
+        work_dir: String::new(),
     }
 }
 
 async fn writer_task(
     rx: mpsc::UnboundedReceiver<Vec<u8>>,
     rdp_writer: WriteHalf<WebSocket>,
-    outbound_limit: Option<u32>,
+    outbound_limit: Option<usize>,
 ) {
     debug!("writer task started");
 
     async fn inner(
         mut rx: mpsc::UnboundedReceiver<Vec<u8>>,
         mut rdp_writer: WriteHalf<WebSocket>,
-        outbound_limit: Option<u32>,
+        outbound_limit: Option<usize>,
     ) -> anyhow::Result<()> {
         while let Some(frame) = rx.next().await {
             match outbound_limit {
-                Some(max_size) if frame.len() > max_size as usize => {
+                Some(max_size) if frame.len() > max_size => {
                     // Send in chunks.
-                    for chunk in frame.chunks(max_size as usize) {
+                    for chunk in frame.chunks(max_size) {
                         rdp_writer.write_all(chunk).await.context("couldn't write chunk")?;
                         rdp_writer.flush().await.context("couldn't flush chunk")?;
                     }
@@ -947,7 +1507,46 @@ struct ConnectParams {
     pcb: Option<String>,
     kdc_proxy_url: Option<String>,
     clipboard_backend: Option<WasmClipboardBackend>,
+    printer_backend: Option<WasmPrinterBackend>,
+    printer_device_id: u32,
+    printer_name: String,
+    printer_driver_name: String,
+    /// Matches the `client_name` in the connector config; used as the
+    /// `computer_name` when constructing the `Rdpdr` processor.
+    computer_name: String,
     use_display_control: bool,
+}
+
+fn default_printer_driver_name() -> String {
+    printer_driver_name_for_macos_major_version(browser_macos_major_version()).to_owned()
+}
+
+fn printer_driver_name_for_macos_major_version(macos_major_version: Option<u32>) -> &'static str {
+    if macos_major_version.is_some_and(|major| 14 <= major) {
+        MICROSOFT_PRINT_TO_PDF_DRIVER_NAME
+    } else {
+        DEFAULT_PRINTER_DRIVER_NAME
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+fn browser_macos_major_version() -> Option<u32> {
+    let user_agent = web_sys::window()?.navigator().user_agent().ok()?;
+    macos_major_version_from_user_agent(&user_agent)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn browser_macos_major_version() -> Option<u32> {
+    None
+}
+
+#[cfg(any(target_arch = "wasm32", test))]
+fn macos_major_version_from_user_agent(user_agent: &str) -> Option<u32> {
+    let (_, version) = user_agent.split_once("Mac OS X ")?;
+    version
+        .split(|ch: char| !ch.is_ascii_digit())
+        .next()
+        .and_then(|major| major.parse().ok())
 }
 
 async fn connect(
@@ -959,6 +1558,11 @@ async fn connect(
         pcb,
         kdc_proxy_url,
         clipboard_backend,
+        printer_backend,
+        printer_device_id,
+        printer_name,
+        printer_driver_name,
+        computer_name,
         use_display_control,
     }: ConnectParams,
 ) -> Result<(connector::ConnectionResult, WebSocket), IronError> {
@@ -973,6 +1577,20 @@ async fn connect(
         connector.attach_static_channel(CliprdrClient::new(Box::new(clipboard_backend)));
     }
 
+    if let Some(printer_backend) = printer_backend {
+        // Windows servers only speak on RDPDR when RDPSND is advertised too
+        // (MS-RDPEFS Appendix A<1>). We do not play audio in the web client,
+        // but the no-op RDPSND processor satisfies that channel dependency.
+        connector.attach_static_channel(Rdpsnd::new(Box::new(NoopRdpsndBackend)));
+        connector.attach_static_channel(
+            Rdpdr::new(Box::new(printer_backend), computer_name).with_printer_driver(
+                printer_device_id,
+                printer_name,
+                printer_driver_name,
+            ),
+        );
+    }
+
     if use_display_control {
         connector.attach_static_channel(
             DrdynvcClient::new().with_dynamic_channel(DisplayControlClient::new(|_| Ok(Vec::new()))),
@@ -984,18 +1602,18 @@ async fn connect(
 
     let connection_result = ironrdp_futures::connect_finalize(
         upgraded,
-        &mut framed,
         connector,
+        &mut framed,
+        &mut WasmNetworkClient,
         (&destination).into(),
         server_public_key,
-        Some(&mut WasmNetworkClient),
         url::Url::parse(kdc_proxy_url.unwrap_or_default().as_str()) // if kdc_proxy_url does not exit, give url parser a empty string, it will fail anyway and map to a None
             .ok()
             .map(|url| KerberosConfig {
                 kdc_proxy_url: Some(url),
                 // HACK: It's supposed to be the computer name of the client, but since it's not easy to retrieve this information in the browser,
                 // we set the destination hostname instead because it happens to work.
-                hostname: Some(destination),
+                hostname: destination,
             }),
     )
     .await?;
@@ -1090,9 +1708,15 @@ where
                     server_addr: _,
                 } => (x224_connection_response, server_cert_chain),
                 ironrdp_rdcleanpath::RDCleanPath::GeneralErr(error) => {
+                    let details = iron_remote_desktop::RDCleanPathDetails::new(
+                        error.http_status_code,
+                        error.wsa_last_error,
+                        error.tls_alert_code,
+                    );
                     return Err(
                         IronError::from(anyhow::Error::new(error).context("received an RDCleanPath error"))
-                            .with_kind(IronErrorKind::RDCleanPath),
+                            .with_kind(IronErrorKind::RDCleanPath)
+                            .with_rdcleanpath_details(details),
                     );
                 }
                 ironrdp_rdcleanpath::RDCleanPath::NegotiationErr {
@@ -1158,8 +1782,414 @@ where
     }
 }
 
-#[expect(clippy::cast_sign_loss)]
-#[expect(clippy::cast_possible_truncation)]
+#[expect(clippy::as_conversions, clippy::cast_sign_loss, clippy::cast_possible_truncation)]
 fn f64_to_u16_saturating_cast(value: f64) -> u16 {
     value as u16
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // Test helpers
+    fn create_test_input_channel() -> (
+        mpsc::UnboundedSender<RdpInputEvent>,
+        mpsc::UnboundedReceiver<RdpInputEvent>,
+    ) {
+        mpsc::unbounded()
+    }
+
+    #[test]
+    fn printer_driver_defaults_to_postscript_when_macos_version_is_unknown() {
+        assert_eq!(
+            printer_driver_name_for_macos_major_version(None),
+            DEFAULT_PRINTER_DRIVER_NAME
+        );
+    }
+
+    #[test]
+    fn printer_driver_uses_pdf_for_macos_14_and_newer() {
+        assert_eq!(
+            printer_driver_name_for_macos_major_version(Some(13)),
+            DEFAULT_PRINTER_DRIVER_NAME
+        );
+        assert_eq!(
+            printer_driver_name_for_macos_major_version(Some(14)),
+            MICROSOFT_PRINT_TO_PDF_DRIVER_NAME
+        );
+        assert_eq!(
+            printer_driver_name_for_macos_major_version(Some(15)),
+            MICROSOFT_PRINT_TO_PDF_DRIVER_NAME
+        );
+    }
+
+    #[test]
+    fn macos_major_version_is_parsed_from_user_agent() {
+        assert_eq!(
+            macos_major_version_from_user_agent("Mozilla/5.0 (Macintosh; Intel Mac OS X 14_6_1) AppleWebKit/605.1.15"),
+            Some(14)
+        );
+        assert_eq!(
+            macos_major_version_from_user_agent("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36"),
+            Some(10)
+        );
+        assert_eq!(
+            macos_major_version_from_user_agent("Mozilla/5.0 (Windows NT 10.0)"),
+            None
+        );
+    }
+
+    #[test]
+    fn test_request_file_contents_parameter_marshalling() {
+        let (tx, mut rx) = create_test_input_channel();
+
+        // Send request with various parameters
+        tx.unbounded_send(RdpInputEvent::ClipboardBackend(
+            WasmClipboardBackendMessage::FileContentsRequestSend {
+                stream_id: 123,
+                index: 5,
+                flags: FileContentsFlags::RANGE,
+                position: 1024,
+                size: 4096,
+                clip_data_id: Some(42),
+            },
+        ))
+        .unwrap();
+
+        // Verify message parameters
+        match rx.try_recv() {
+            Ok(RdpInputEvent::ClipboardBackend(WasmClipboardBackendMessage::FileContentsRequestSend {
+                stream_id,
+                index,
+                flags,
+                position,
+                size,
+                clip_data_id,
+            })) => {
+                assert_eq!(stream_id, 123);
+                assert_eq!(index, 5);
+                assert_eq!(flags, FileContentsFlags::RANGE);
+                assert_eq!(position, 1024);
+                assert_eq!(size, 4096);
+                assert_eq!(clip_data_id, Some(42));
+            }
+            _ => panic!("Expected FileContentsRequestSend with correct parameters"),
+        }
+    }
+
+    #[test]
+    fn test_request_file_contents_size_flag() {
+        let (tx, mut rx) = create_test_input_channel();
+
+        // Send SIZE request
+        tx.unbounded_send(RdpInputEvent::ClipboardBackend(
+            WasmClipboardBackendMessage::FileContentsRequestSend {
+                stream_id: 1,
+                index: 0,
+                flags: FileContentsFlags::SIZE,
+                position: 0,
+                size: 8,
+                clip_data_id: Some(1),
+            },
+        ))
+        .unwrap();
+
+        match rx.try_recv() {
+            Ok(RdpInputEvent::ClipboardBackend(WasmClipboardBackendMessage::FileContentsRequestSend {
+                flags, ..
+            })) => {
+                assert_eq!(flags, FileContentsFlags::SIZE);
+            }
+            _ => panic!("Expected SIZE request"),
+        }
+    }
+
+    #[test]
+    fn test_request_file_contents_without_clip_data_id() {
+        let (tx, mut rx) = create_test_input_channel();
+
+        // Send request without clip_data_id
+        tx.unbounded_send(RdpInputEvent::ClipboardBackend(
+            WasmClipboardBackendMessage::FileContentsRequestSend {
+                stream_id: 10,
+                index: 0,
+                flags: FileContentsFlags::RANGE,
+                position: 0,
+                size: 1024,
+                clip_data_id: None,
+            },
+        ))
+        .unwrap();
+
+        match rx.try_recv() {
+            Ok(RdpInputEvent::ClipboardBackend(WasmClipboardBackendMessage::FileContentsRequestSend {
+                clip_data_id,
+                ..
+            })) => {
+                assert_eq!(clip_data_id, None);
+            }
+            _ => panic!("Expected request without clip_data_id"),
+        }
+    }
+
+    #[test]
+    fn test_submit_file_contents_success_response() {
+        let (tx, mut rx) = create_test_input_channel();
+
+        let data = vec![1, 2, 3, 4, 5];
+        tx.unbounded_send(RdpInputEvent::ClipboardBackend(
+            WasmClipboardBackendMessage::FileContentsResponseSend {
+                stream_id: 42,
+                is_error: false,
+                data: data.clone(),
+            },
+        ))
+        .unwrap();
+
+        match rx.try_recv() {
+            Ok(RdpInputEvent::ClipboardBackend(WasmClipboardBackendMessage::FileContentsResponseSend {
+                stream_id,
+                is_error,
+                data: received_data,
+            })) => {
+                assert_eq!(stream_id, 42);
+                assert!(!is_error);
+                assert_eq!(received_data, data);
+            }
+            _ => panic!("Expected FileContentsResponseSend success"),
+        }
+    }
+
+    #[test]
+    fn test_submit_file_contents_error_response() {
+        let (tx, mut rx) = create_test_input_channel();
+
+        tx.unbounded_send(RdpInputEvent::ClipboardBackend(
+            WasmClipboardBackendMessage::FileContentsResponseSend {
+                stream_id: 99,
+                is_error: true,
+                data: vec![],
+            },
+        ))
+        .unwrap();
+
+        match rx.try_recv() {
+            Ok(RdpInputEvent::ClipboardBackend(WasmClipboardBackendMessage::FileContentsResponseSend {
+                is_error,
+                ..
+            })) => {
+                assert!(is_error);
+            }
+            _ => panic!("Expected error response"),
+        }
+    }
+
+    #[test]
+    fn test_submit_file_contents_size_response() {
+        let (tx, mut rx) = create_test_input_channel();
+
+        // 8-byte size response (little-endian)
+        let size_data = vec![0x00, 0x10, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00]; // 4096 bytes
+
+        tx.unbounded_send(RdpInputEvent::ClipboardBackend(
+            WasmClipboardBackendMessage::FileContentsResponseSend {
+                stream_id: 1,
+                is_error: false,
+                data: size_data.clone(),
+            },
+        ))
+        .unwrap();
+
+        match rx.try_recv() {
+            Ok(RdpInputEvent::ClipboardBackend(WasmClipboardBackendMessage::FileContentsResponseSend {
+                data, ..
+            })) => {
+                assert_eq!(data.len(), 8);
+                assert_eq!(data, size_data);
+            }
+            _ => panic!("Expected size response"),
+        }
+    }
+
+    #[test]
+    fn test_initiate_file_copy_message() {
+        let (tx, mut rx) = create_test_input_channel();
+
+        let files = vec![
+            FileMetadata {
+                name: "file1.txt".to_owned(),
+                path: None,
+                size: 1024,
+                last_modified: 1_700_000_000_000,
+                is_directory: false,
+            },
+            FileMetadata {
+                name: "file2.pdf".to_owned(),
+                path: Some("docs".to_owned()),
+                size: 2048,
+                last_modified: 1_700_000_001_000,
+                is_directory: false,
+            },
+        ];
+
+        tx.unbounded_send(RdpInputEvent::ClipboardBackend(
+            WasmClipboardBackendMessage::InitiateFileCopy { files },
+        ))
+        .unwrap();
+
+        match rx.try_recv() {
+            Ok(RdpInputEvent::ClipboardBackend(WasmClipboardBackendMessage::InitiateFileCopy {
+                files: received_files,
+            })) => {
+                assert_eq!(received_files.len(), 2);
+                assert_eq!(received_files[0].name, "file1.txt");
+                assert_eq!(received_files[0].path, None);
+                assert_eq!(received_files[0].size, 1024);
+                assert_eq!(received_files[1].name, "file2.pdf");
+                assert_eq!(received_files[1].path, Some("docs".to_owned()));
+                assert_eq!(received_files[1].size, 2048);
+            }
+            _ => panic!("Expected InitiateFileCopy message"),
+        }
+    }
+
+    #[test]
+    fn test_large_position_value_marshalling() {
+        let (tx, mut rx) = create_test_input_channel();
+
+        // Test with large position value (near u64 max)
+        let large_position = u64::MAX - 1000;
+
+        tx.unbounded_send(RdpInputEvent::ClipboardBackend(
+            WasmClipboardBackendMessage::FileContentsRequestSend {
+                stream_id: 1,
+                index: 0,
+                flags: FileContentsFlags::RANGE,
+                position: large_position,
+                size: 1024,
+                clip_data_id: Some(1),
+            },
+        ))
+        .unwrap();
+
+        match rx.try_recv() {
+            Ok(RdpInputEvent::ClipboardBackend(WasmClipboardBackendMessage::FileContentsRequestSend {
+                position,
+                ..
+            })) => {
+                assert_eq!(position, large_position);
+            }
+            _ => panic!("Expected correct position marshalling"),
+        }
+    }
+
+    #[test]
+    fn test_zero_size_file() {
+        let (tx, mut rx) = create_test_input_channel();
+
+        let files = vec![FileMetadata {
+            name: "empty.txt".to_owned(),
+            path: None,
+            size: 0,
+            last_modified: 0,
+            is_directory: false,
+        }];
+
+        tx.unbounded_send(RdpInputEvent::ClipboardBackend(
+            WasmClipboardBackendMessage::InitiateFileCopy { files },
+        ))
+        .unwrap();
+
+        match rx.try_recv() {
+            Ok(RdpInputEvent::ClipboardBackend(WasmClipboardBackendMessage::InitiateFileCopy {
+                files: received_files,
+            })) => {
+                assert_eq!(received_files[0].size, 0);
+            }
+            _ => panic!("Expected zero-size file"),
+        }
+    }
+
+    #[test]
+    fn test_file_with_special_characters_in_name() {
+        let (tx, mut rx) = create_test_input_channel();
+
+        let files = vec![FileMetadata {
+            name: "test file (1) [copy].txt".to_owned(),
+            path: None,
+            size: 100,
+            last_modified: 0,
+            is_directory: false,
+        }];
+
+        tx.unbounded_send(RdpInputEvent::ClipboardBackend(
+            WasmClipboardBackendMessage::InitiateFileCopy { files },
+        ))
+        .unwrap();
+
+        match rx.try_recv() {
+            Ok(RdpInputEvent::ClipboardBackend(WasmClipboardBackendMessage::InitiateFileCopy {
+                files: received_files,
+            })) => {
+                assert_eq!(received_files[0].name, "test file (1) [copy].txt");
+            }
+            _ => panic!("Expected file with special characters"),
+        }
+    }
+
+    #[test]
+    fn test_empty_file_list() {
+        let (tx, mut rx) = create_test_input_channel();
+
+        let files: Vec<FileMetadata> = vec![];
+
+        tx.unbounded_send(RdpInputEvent::ClipboardBackend(
+            WasmClipboardBackendMessage::InitiateFileCopy { files },
+        ))
+        .unwrap();
+
+        match rx.try_recv() {
+            Ok(RdpInputEvent::ClipboardBackend(WasmClipboardBackendMessage::InitiateFileCopy {
+                files: received_files,
+            })) => {
+                assert!(received_files.is_empty());
+            }
+            _ => panic!("Expected empty file list"),
+        }
+    }
+
+    #[test]
+    fn test_flags_bits_conversion() {
+        let (tx, mut rx) = create_test_input_channel();
+
+        // Test SIZE flag (0x1)
+        let size_flags = FileContentsFlags::SIZE;
+        assert_eq!(size_flags.bits(), 0x1);
+
+        // Test DATA flag (0x2)
+        let data_flags = FileContentsFlags::RANGE;
+        assert_eq!(data_flags.bits(), 0x2);
+
+        // Test that flags convert correctly through the channel
+        tx.unbounded_send(RdpInputEvent::ClipboardBackend(
+            WasmClipboardBackendMessage::FileContentsRequestSend {
+                stream_id: 1,
+                index: 0,
+                flags: FileContentsFlags::from_bits_truncate(0x1),
+                position: 0,
+                size: 8,
+                clip_data_id: None,
+            },
+        ))
+        .unwrap();
+
+        match rx.try_recv() {
+            Ok(RdpInputEvent::ClipboardBackend(WasmClipboardBackendMessage::FileContentsRequestSend {
+                flags, ..
+            })) => {
+                assert_eq!(flags.bits(), 0x1);
+            }
+            _ => panic!("Expected correct flags conversion"),
+        }
+    }
 }

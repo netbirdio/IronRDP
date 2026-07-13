@@ -1,14 +1,15 @@
 //! This module contains the RDP_PRECONNECTION_PDU_V1 and RDP_PRECONNECTION_PDU_V2 structures.
 
 use ironrdp_core::{
-    cast_length, ensure_fixed_part_size, ensure_size, invalid_field_err, invalid_field_err_with_source, read_padding,
-    write_padding, Decode, DecodeResult, Encode, EncodeResult, ReadCursor, WriteCursor,
+    Decode, DecodeResult, Encode, EncodeResult, ReadCursor, WriteCursor, cast_length, ensure_fixed_part_size,
+    ensure_size, invalid_field_err, invalid_field_err_with_source, read_padding, write_padding,
 };
 
 use crate::Pdu;
 
 /// Preconnection PDU version
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
 pub struct PcbVersion(pub u32);
 
 impl PcbVersion {
@@ -26,6 +27,7 @@ impl PcbVersion {
 /// use this string and the Id field of the RDP_PRECONNECTION_PDU_V1 packet to
 /// determine the RDP source. This string is opaque to the protocol.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
 pub struct PreconnectionBlob {
     /// Preconnection PDU version
     pub version: PcbVersion,

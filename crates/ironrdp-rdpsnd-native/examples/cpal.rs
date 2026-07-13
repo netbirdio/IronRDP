@@ -12,8 +12,8 @@ use tracing::debug;
 
 fn setup_logging() -> anyhow::Result<()> {
     use tracing::metadata::LevelFilter;
-    use tracing_subscriber::prelude::*;
     use tracing_subscriber::EnvFilter;
+    use tracing_subscriber::prelude::*;
 
     let fmt_layer = tracing_subscriber::fmt::layer().compact();
 
@@ -43,7 +43,7 @@ fn main() -> anyhow::Result<()> {
         data: None,
     };
     let (tx, rx) = mpsc::channel();
-    let stream = DecodeStream::new(&rx_format, rx).unwrap();
+    let stream = DecodeStream::new(&rx_format, rx)?;
 
     let producer = thread::spawn(move || {
         let data_chunks = vec![vec![1u8, 2, 3], vec![4, 5, 6], vec![7, 8, 9]];
@@ -54,7 +54,7 @@ fn main() -> anyhow::Result<()> {
         }
     });
 
-    stream.stream.play()?;
+    stream.stream().play()?;
     thread::sleep(Duration::from_secs(3));
     let _ = producer.join();
 

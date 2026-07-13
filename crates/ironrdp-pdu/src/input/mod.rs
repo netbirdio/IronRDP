@@ -1,12 +1,9 @@
-use std::io;
-
 use ironrdp_core::{
-    ensure_fixed_part_size, ensure_size, invalid_field_err, read_padding, write_padding, Decode, DecodeResult, Encode,
-    EncodeResult, ReadCursor, WriteCursor,
+    Decode, DecodeResult, Encode, EncodeResult, ReadCursor, WriteCursor, cast_length, ensure_fixed_part_size,
+    ensure_size, invalid_field_err, read_padding, write_padding,
 };
-use num_derive::{FromPrimitive, ToPrimitive};
-use num_traits::{FromPrimitive as _, ToPrimitive as _};
-use thiserror::Error;
+use num_derive::FromPrimitive;
+use num_traits::FromPrimitive as _;
 
 pub mod fast_path;
 pub mod mouse;
@@ -26,6 +23,7 @@ pub use self::unicode::UnicodePdu;
 pub use self::unused::UnusedPdu;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
 pub struct InputEventPdu(pub Vec<InputEvent>);
 
 impl InputEventPdu {
@@ -38,7 +36,7 @@ impl Encode for InputEventPdu {
     fn encode(&self, dst: &mut WriteCursor<'_>) -> EncodeResult<()> {
         ensure_size!(in: dst, size: self.size());
 
-        dst.write_u16(self.0.len() as u16);
+        dst.write_u16(cast_length!("input events count", self.0.len())?);
         write_padding!(dst, 2);
 
         for event in self.0.iter() {
@@ -61,11 +59,11 @@ impl<'de> Decode<'de> for InputEventPdu {
     fn decode(src: &mut ReadCursor<'de>) -> DecodeResult<Self> {
         ensure_fixed_part_size!(in: src);
 
-        let number_of_events = src.read_u16();
+        let number_of_events = usize::from(src.read_u16());
         read_padding!(src, 2);
 
-        let events = (0..number_of_events)
-            .map(|_| InputEvent::decode(src))
+        let events = core::iter::repeat_with(|| InputEvent::decode(src))
+            .take(number_of_events)
             .collect::<Result<Vec<_>, _>>()?;
 
         Ok(Self(events))
@@ -73,6 +71,7 @@ impl<'de> Decode<'de> for InputEventPdu {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
 pub enum InputEvent {
     Sync(SyncPdu),
     Unused(UnusedPdu),
@@ -94,7 +93,7 @@ impl Encode for InputEvent {
         ensure_fixed_part_size!(in: dst);
 
         dst.write_u32(0); // event time is ignored by a server
-        dst.write_u16(InputEventType::from(self).to_u16().unwrap());
+        dst.write_u16(InputEventType::from(self).as_u16());
 
         match self {
             Self::Sync(pdu) => pdu.encode(dst),
@@ -146,7 +145,7 @@ impl<'de> Decode<'de> for InputEvent {
     }
 }
 
-#[derive(Debug, Copy, Clone, PartialEq, FromPrimitive, ToPrimitive)]
+#[derive(Debug, Copy, Clone, PartialEq, FromPrimitive)]
 #[repr(u16)]
 enum InputEventType {
     Sync = 0x0000,
@@ -156,6 +155,16 @@ enum InputEventType {
     Mouse = 0x8001,
     MouseX = 0x8002,
     MouseRel = 0x8004,
+}
+
+impl InputEventType {
+    #[expect(
+        clippy::as_conversions,
+        reason = "guarantees discriminant layout, and as is the only way to cast enum -> primitive"
+    )]
+    fn as_u16(self) -> u16 {
+        self as u16
+    }
 }
 
 impl From<&InputEvent> for InputEventType {
@@ -170,22 +179,4 @@ impl From<&InputEvent> for InputEventType {
             InputEvent::MouseRel(_) => Self::MouseRel,
         }
     }
-}
-
-#[derive(Debug, Error)]
-pub enum InputEventError {
-    #[error("IO error")]
-    IOError(#[from] io::Error),
-    #[error("invalid Input Event type: {0}")]
-    InvalidInputEventType(u16),
-    #[error("encryption not supported")]
-    EncryptionNotSupported,
-    #[error("event code not supported {0}")]
-    EventCodeUnsupported(u8),
-    #[error("keyboard flags not supported {0}")]
-    KeyboardFlagsUnsupported(u8),
-    #[error("synchronize flags not supported {0}")]
-    SynchronizeFlagsUnsupported(u8),
-    #[error("Fast-Path Input Event PDU is empty")]
-    EmptyFastPathInput,
 }

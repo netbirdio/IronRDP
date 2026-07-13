@@ -1,7 +1,8 @@
 use bitflags::bitflags;
-use ironrdp_core::{ensure_fixed_part_size, Decode, DecodeResult, Encode, EncodeResult, ReadCursor, WriteCursor};
+use ironrdp_core::{Decode, DecodeResult, Encode, EncodeResult, ReadCursor, WriteCursor, ensure_fixed_part_size};
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
 pub struct MouseRelPdu {
     pub flags: PointerRelFlags,
     pub x_delta: i16,
@@ -38,7 +39,7 @@ impl<'de> Decode<'de> for MouseRelPdu {
     fn decode(src: &mut ReadCursor<'de>) -> DecodeResult<Self> {
         ensure_fixed_part_size!(in: src);
 
-        let flags = PointerRelFlags::from_bits_truncate(src.read_u16());
+        let flags = PointerRelFlags::from_bits_retain(src.read_u16());
         let x_delta = src.read_i16();
         let y_delta = src.read_i16();
 
@@ -52,6 +53,7 @@ impl<'de> Decode<'de> for MouseRelPdu {
 
 bitflags! {
     #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+    #[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
     pub struct PointerRelFlags: u16 {
         const MOVE = 0x0800;
         const DOWN = 0x8000;
@@ -60,5 +62,7 @@ bitflags! {
         const BUTTON3 = 0x4000;
         const XBUTTON1 = 0x0001;
         const XBUTTON2 = 0x0002;
+
+        const _ = !0;
     }
 }

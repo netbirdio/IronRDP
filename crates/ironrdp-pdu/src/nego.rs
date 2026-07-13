@@ -3,13 +3,13 @@
 use core::fmt;
 
 use bitflags::bitflags;
-use ironrdp_core::{ensure_size, invalid_field_err, unexpected_message_type_err, ReadCursor, WriteCursor};
+use ironrdp_core::{ReadCursor, WriteCursor, ensure_size, invalid_field_err, unexpected_message_type_err};
 use tap::prelude::*;
 
 use crate::tpdu::{TpduCode, TpduHeader};
 use crate::tpkt::TpktHeader;
 use crate::x224::X224Pdu;
-use crate::{impl_x224_pdu_pod, DecodeResult, EncodeResult, Pdu as _};
+use crate::{DecodeResult, EncodeResult, Pdu as _, impl_x224_pdu_pod};
 
 bitflags! {
     /// A 32-bit, unsigned integer that contains flags indicating the supported security protocols.
@@ -17,6 +17,7 @@ bitflags! {
     /// Used to negotiate the security protocol to use during the Connection Initiation phase using
     /// the [`ConnectionConfirm`] and [`ConnectionRequest`] messages.
     #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+    #[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
     pub struct SecurityProtocol: u32 {
         /// PROTOCOL_SSL, TLS + login subsystem (winlogon.exe)
         const SSL = 0x0000_0001;
@@ -65,6 +66,8 @@ bitflags! {
         const RESTRICTED_ADMIN_MODE_REQUIRED = 0x01;
         const REDIRECTED_AUTHENTICATION_MODE_REQUIRED = 0x02;
         const CORRELATION_INFO_PRESENT = 0x08;
+
+        const _ = !0;
     }
 }
 
@@ -81,11 +84,14 @@ bitflags! {
         const RDP_NEG_RSP_RESERVED = 0x04;
         const RESTRICTED_ADMIN_MODE_SUPPORTED = 0x08;
         const REDIRECTED_AUTHENTICATION_MODE_SUPPORTED = 0x10;
+
+        const _ = !0;
     }
 }
 
 /// A 32-bit, unsigned integer that specifies the negotiation failure code
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
 pub struct FailureCode(u32);
 
 impl FailureCode {
@@ -157,6 +163,7 @@ impl fmt::Display for FailureCode {
 ///
 /// * [Client X.224 Connection Request PDU](https://docs.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpbcgr/18a27ef9-6f9a-4501-b000-94b1fe3c2c10)
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
 pub enum NegoRequestData {
     RoutingToken(RoutingToken),
     Cookie(Cookie),
@@ -194,6 +201,7 @@ impl NegoRequestData {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
 pub struct Cookie(pub String);
 
 impl Cookie {
@@ -213,6 +221,7 @@ impl Cookie {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
 pub struct RoutingToken(pub String);
 
 impl RoutingToken {
@@ -318,7 +327,7 @@ impl<'de> X224Pdu<'de> for ConnectionRequest {
                 return Err(unexpected_message_type_err!(Self::NAME, u8::from(msg_type)));
             }
 
-            let flags = RequestFlags::from_bits_truncate(src.read_u8());
+            let flags = RequestFlags::from_bits_retain(src.read_u8());
 
             if flags.contains(RequestFlags::CORRELATION_INFO_PRESENT) {
                 // TODO(#111): support for RDP_NEG_CORRELATION_INFO
@@ -331,7 +340,7 @@ impl<'de> X224Pdu<'de> for ConnectionRequest {
 
             let _length = src.read_u16();
 
-            let protocol = SecurityProtocol::from_bits_truncate(src.read_u32());
+            let protocol = SecurityProtocol::from_bits_retain(src.read_u32());
 
             Ok(Self {
                 nego_data,
@@ -410,9 +419,9 @@ impl<'de> X224Pdu<'de> for ConnectionConfirm {
 
             match NegoMsgType::from(src.read_u8()) {
                 NegoMsgType::RESPONSE => {
-                    let flags = ResponseFlags::from_bits_truncate(src.read_u8());
+                    let flags = ResponseFlags::from_bits_retain(src.read_u8());
                     let _length = src.read_u16();
-                    let protocol = SecurityProtocol::from_bits_truncate(src.read_u32());
+                    let protocol = SecurityProtocol::from_bits_retain(src.read_u32());
 
                     Ok(Self::Response { flags, protocol })
                 }

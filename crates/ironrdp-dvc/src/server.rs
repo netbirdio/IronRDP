@@ -1,25 +1,27 @@
 use alloc::boxed::Box;
+use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
+use core::any::TypeId;
 use core::fmt;
 
-use ironrdp_core::{cast_length, impl_as_any, invalid_field_err, Decode as _, DecodeResult, ReadCursor};
+use ironrdp_core::{Decode as _, DecodeResult, ReadCursor, impl_as_any, invalid_field_err};
 use ironrdp_pdu::{self as pdu, decode_err, encode_err, pdu_other_err};
 use ironrdp_svc::{ChannelFlags, CompressionCondition, SvcMessage, SvcProcessor, SvcServerProcessor};
-use pdu::gcc::ChannelName;
 use pdu::PduResult;
-use slab::Slab;
+use pdu::gcc::ChannelName;
 use tracing::debug;
 
 use crate::pdu::{
-    CapabilitiesRequestPdu, CapsVersion, CreateRequestPdu, CreationStatus, DrdynvcClientPdu, DrdynvcServerPdu,
+    CapabilitiesRequestPdu, CapsVersion, ClosePdu, CreateRequestPdu, CreationStatus, DrdynvcClientPdu, DrdynvcServerPdu,
 };
-use crate::{encode_dvc_messages, CompleteData, DvcProcessor};
+use crate::{CompleteData, DvcProcessor, DynamicChannelMut, DynamicChannelRef, encode_dvc_messages};
 
 pub trait DvcServerProcessor: DvcProcessor {}
 
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
 enum ChannelState {
-    Closed,
+    Pending,
+    /// `Create Request` has been sent; awaiting `Create Response` from the client.
     Creation,
     Opened,
     CreationFailed(u32),
@@ -29,32 +31,105 @@ struct DynamicChannel {
     state: ChannelState,
     processor: Box<dyn DvcProcessor>,
     complete_data: CompleteData,
+    channel_id: u32,
+}
+
+impl Drop for DynamicChannel {
+    fn drop(&mut self) {
+        if self.state == ChannelState::Opened {
+            self.processor.close(self.channel_id);
+        }
+    }
+}
+
+struct DynamicChannelAllocator {
+    dynamic_channels: BTreeMap<u32, DynamicChannel>,
+    next_channel_id: u32,
+}
+
+impl<'a> IntoIterator for &'a DynamicChannelAllocator {
+    type Item = (&'a u32, &'a DynamicChannel);
+
+    type IntoIter = alloc::collections::btree_map::Iter<'a, u32, DynamicChannel>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.dynamic_channels.iter()
+    }
+}
+
+impl<'a> IntoIterator for &'a mut DynamicChannelAllocator {
+    type Item = (&'a u32, &'a mut DynamicChannel);
+    type IntoIter = alloc::collections::btree_map::IterMut<'a, u32, DynamicChannel>;
+    fn into_iter(self) -> Self::IntoIter {
+        self.dynamic_channels.iter_mut()
+    }
+}
+
+impl DynamicChannelAllocator {
+    fn new() -> Self {
+        Self {
+            dynamic_channels: BTreeMap::new(),
+            next_channel_id: 0,
+        }
+    }
+
+    fn insert_channel<T>(&mut self, processor: T, state: ChannelState) -> u32
+    where
+        T: DvcServerProcessor + 'static,
+    {
+        let channel_id = self.next_channel_id;
+        self.dynamic_channels
+            .insert(channel_id, DynamicChannel::new(processor, channel_id, state));
+        self.next_channel_id = self
+            .next_channel_id
+            .checked_add(1)
+            .expect("dynamic channels reaches `u32::MAX`");
+        channel_id
+    }
+
+    fn get(&self, channel_id: u32) -> Option<&DynamicChannel> {
+        self.dynamic_channels.get(&channel_id)
+    }
+
+    fn get_mut(&mut self, channel_id: u32) -> Option<&mut DynamicChannel> {
+        self.dynamic_channels.get_mut(&channel_id)
+    }
+
+    fn remove(&mut self, channel_id: u32) -> Option<DynamicChannel> {
+        self.dynamic_channels.remove(&channel_id)
+    }
 }
 
 impl DynamicChannel {
-    fn new<T>(processor: T) -> Self
+    fn new<T>(processor: T, channel_id: u32, state: ChannelState) -> Self
     where
         T: DvcServerProcessor + 'static,
     {
         Self {
-            state: ChannelState::Closed,
+            state,
             processor: Box::new(processor),
             complete_data: CompleteData::new(),
+            channel_id,
         }
+    }
+
+    fn processor_type_id(&self) -> TypeId {
+        self.processor.as_any().type_id()
     }
 }
 /// DRDYNVC Static Virtual Channel (the Remote Desktop Protocol: Dynamic Virtual Channel Extension)
 ///
 /// It adds support for dynamic virtual channels (DVC).
 pub struct DrdynvcServer {
-    dynamic_channels: Slab<DynamicChannel>,
+    dynamic_channels: DynamicChannelAllocator,
+    type_id_to_channel_id: BTreeMap<TypeId, u32>,
 }
 
 impl fmt::Debug for DrdynvcServer {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "DrdynvcServer([")?;
 
-        for (i, (id, channel)) in self.dynamic_channels.iter().enumerate() {
+        for (i, (id, channel)) in self.dynamic_channels.into_iter().enumerate() {
             if i > 0 {
                 write!(f, ", ")?;
             }
@@ -70,26 +145,106 @@ impl DrdynvcServer {
 
     pub fn new() -> Self {
         Self {
-            dynamic_channels: Slab::new(),
+            dynamic_channels: DynamicChannelAllocator::new(),
+            type_id_to_channel_id: BTreeMap::new(),
         }
     }
 
-    // FIXME(#61): it’s likely we want to enable adding dynamic channels at any point during the session (message passing? other approach?)
+    pub fn get_channel_id_by_type<T>(&self) -> Option<u32>
+    where
+        T: DvcServerProcessor + 'static,
+    {
+        self.type_id_to_channel_id.get(&TypeId::of::<T>()).copied()
+    }
 
+    /// Returns `true` if the DVC channel with the given ID has completed
+    /// its creation handshake and is in the `Opened` state.
+    pub fn is_channel_opened(&self, channel_id: u32) -> bool {
+        self.dynamic_channels
+            .get(channel_id)
+            .is_some_and(|c| c.state == ChannelState::Opened)
+    }
+
+    /// Registers a dynamic channel with the server.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the number of registered dynamic channels reaches `u32::MAX`.
     #[must_use]
     pub fn with_dynamic_channel<T>(mut self, channel: T) -> Self
     where
         T: DvcServerProcessor + 'static,
     {
-        self.dynamic_channels.insert(DynamicChannel::new(channel));
+        let channel_id = self.dynamic_channels.insert_channel(channel, ChannelState::Pending);
+        self.type_id_to_channel_id.insert(TypeId::of::<T>(), channel_id);
         self
     }
 
     fn channel_by_id(&mut self, id: u32) -> DecodeResult<&mut DynamicChannel> {
-        let id = cast_length!("DRDYNVC", "", id)?;
         self.dynamic_channels
             .get_mut(id)
             .ok_or_else(|| invalid_field_err!("DRDYNVC", "", "invalid channel id"))
+    }
+
+    pub fn dvc_by_id<T: DvcServerProcessor>(&self, id: u32) -> Option<DynamicChannelRef<'_, T>> {
+        let channel = self.dynamic_channels.get(id)?;
+        if channel.state != ChannelState::Opened {
+            return None;
+        }
+        channel
+            .processor
+            .as_any()
+            .downcast_ref()
+            .map(|p| DynamicChannelRef::new(id, p))
+    }
+
+    pub fn dvc_by_id_mut<T: DvcServerProcessor>(&mut self, id: u32) -> Option<DynamicChannelMut<'_, T>> {
+        let channel = self.dynamic_channels.get_mut(id)?;
+        if channel.state != ChannelState::Opened {
+            return None;
+        }
+        channel
+            .processor
+            .as_any_mut()
+            .downcast_mut()
+            .map(|p| DynamicChannelMut::new(id, p))
+    }
+
+    /// Creates a new DVC, returns CreateRequest PDU to send to client.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the number of registered dynamic channels reaches `u32::MAX`.
+    pub fn create_channel<T>(&mut self, channel: T) -> PduResult<SvcMessage>
+    where
+        T: DvcServerProcessor + 'static,
+    {
+        let channel_name = channel.channel_name().into();
+
+        let channel_id = self.dynamic_channels.insert_channel(channel, ChannelState::Creation);
+        let req = DrdynvcServerPdu::Create(CreateRequestPdu::new(channel_id, channel_name));
+        as_svc_msg_with_flag(req)
+    }
+
+    fn remove_by_channel_id(&mut self, id: u32) -> Option<DynamicChannel> {
+        self.dynamic_channels.remove(id).inspect(|dvc| {
+            let type_id = dvc.processor_type_id();
+
+            // Only matters for pre-registered channels
+            if let alloc::collections::btree_map::Entry::Occupied(entry) = self.type_id_to_channel_id.entry(type_id)
+                && entry.get() == &id
+            {
+                entry.remove();
+            }
+        })
+    }
+
+    pub fn close_channel(&mut self, channel_id: u32) -> Option<SvcMessage> {
+        self.remove_by_channel_id(channel_id)?;
+        Some(
+            SvcMessage::from(DrdynvcServerPdu::Close(ClosePdu::new(channel_id)))
+                .with_flags(ChannelFlags::SHOW_PROTOCOL),
+        )
     }
 }
 
@@ -111,7 +266,7 @@ impl SvcProcessor for DrdynvcServer {
     }
 
     fn start(&mut self) -> PduResult<Vec<SvcMessage>> {
-        let cap = CapabilitiesRequestPdu::new(CapsVersion::V1, None);
+        let cap = CapabilitiesRequestPdu::new(CapsVersion::V2, None);
         let req = DrdynvcServerPdu::Capabilities(cap);
         let msg = as_svc_msg_with_flag(req)?;
         Ok(alloc::vec![msg])
@@ -124,41 +279,34 @@ impl SvcProcessor for DrdynvcServer {
         match pdu {
             DrdynvcClientPdu::Capabilities(caps_resp) => {
                 debug!("Got DVC Capabilities Response PDU: {caps_resp:?}");
-                for (id, c) in self.dynamic_channels.iter_mut() {
-                    if c.state != ChannelState::Closed {
+                for (id, c) in &mut self.dynamic_channels {
+                    if c.state != ChannelState::Pending {
                         continue;
                     }
-                    let req = DrdynvcServerPdu::Create(CreateRequestPdu::new(
-                        id.try_into()
-                            .map_err(|e| pdu_other_err!("invalid channel id", source: e))?,
-                        c.processor.channel_name().into(),
-                    ));
+                    let req = DrdynvcServerPdu::Create(CreateRequestPdu::new(*id, c.processor.channel_name().into()));
                     c.state = ChannelState::Creation;
                     resp.push(as_svc_msg_with_flag(req)?);
                 }
             }
             DrdynvcClientPdu::Create(create_resp) => {
                 debug!("Got DVC Create Response PDU: {create_resp:?}");
-                let id = create_resp.channel_id;
+                let id = create_resp.channel_id();
                 let c = self.channel_by_id(id).map_err(|e| decode_err!(e))?;
                 if c.state != ChannelState::Creation {
                     return Err(pdu_other_err!("invalid channel state"));
                 }
-                if create_resp.creation_status != CreationStatus::OK {
-                    c.state = ChannelState::CreationFailed(create_resp.creation_status.into());
+                if create_resp.creation_status() != CreationStatus::OK {
+                    c.state = ChannelState::CreationFailed(create_resp.creation_status().into());
                     return Ok(resp);
                 }
                 c.state = ChannelState::Opened;
-                let msg = c.processor.start(create_resp.channel_id)?;
+                let msg = c.processor.start(create_resp.channel_id())?;
                 resp.extend(encode_dvc_messages(id, msg, ChannelFlags::SHOW_PROTOCOL).map_err(|e| encode_err!(e))?);
             }
-            DrdynvcClientPdu::Close(close_resp) => {
-                debug!("Got DVC Close Response PDU: {close_resp:?}");
-                let c = self.channel_by_id(close_resp.channel_id).map_err(|e| decode_err!(e))?;
-                if c.state != ChannelState::Opened {
-                    return Err(pdu_other_err!("invalid channel state"));
-                }
-                c.state = ChannelState::Closed;
+            DrdynvcClientPdu::Close(close) => {
+                debug!("Got DVC Close PDU: {close:?}");
+                let channel_id = close.channel_id();
+                self.remove_by_channel_id(channel_id);
             }
             DrdynvcClientPdu::Data(data) => {
                 let channel_id = data.channel_id();

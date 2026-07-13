@@ -1,4 +1,18 @@
+mod delayed_rendering;
+mod delayed_rendering_integration;
+mod file_contents_state_machine;
+mod file_contents_validation;
+mod file_list_format;
+mod file_transfer_capabilities;
 mod format;
+mod lock_lifecycle;
+mod lock_strategy;
+mod lock_timeout;
+mod path_sanitization;
+mod preferred_drop_effect;
+mod server_role;
+mod test_helpers;
+mod upload_and_cleanup;
 
 use expect_test::expect;
 use ironrdp_cliprdr::pdu::{
@@ -94,11 +108,11 @@ encode_decode_test! {
             0x00, 0x00, 0x00, 0x00, 0x08, 0x00, 0x00, 0x00,
         ];
 
-    file_contents_request_data:
+    file_contents_request_range:
         ClipboardPdu::FileContentsRequest(FileContentsRequest {
             stream_id: 2,
             index: 1,
-            flags: FileContentsFlags::DATA,
+            flags: FileContentsFlags::RANGE,
             position: 0,
             requested_size: 65536,
             data_id: None,
@@ -320,13 +334,11 @@ fn fake_format_list(use_ascii: bool, use_long_format: bool) -> FormatList<'stati
         ClipboardFormat::new(ClipboardFormatId::new(11)).with_name(ClipboardFormatName::new("World")),
     ];
 
-    let list = if use_ascii {
+    if use_ascii {
         FormatList::new_ascii(&formats, use_long_format).unwrap()
     } else {
         FormatList::new_unicode(&formats, use_long_format).unwrap()
-    };
-
-    list
+    }
 }
 
 #[test]
@@ -356,7 +368,7 @@ fn metafile_pdu_ms() {
         assert_eq!(metafile.y_ext, 423);
 
         // Just check some known arbitrary byte in raw metafile data
-        assert_eq!(metafile.data()[metafile.data().len() - 6], 0x03);
+        assert_eq!(metafile.data[metafile.data.len() - 6], 0x03);
     } else {
         panic!("Expected FormatDataResponse");
     };
@@ -417,6 +429,7 @@ fn file_list_pdu_ms() {
                         44,
                     ),
                     name: "File1.txt",
+                    relative_path: None,
                 },
                 FileDescriptor {
                     attributes: Some(
@@ -431,6 +444,7 @@ fn file_list_pdu_ms() {
                         10,
                     ),
                     name: "File2.txt",
+                    relative_path: None,
                 },
             ]
         "#]]

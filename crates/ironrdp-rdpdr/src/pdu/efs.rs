@@ -7,11 +7,11 @@ use core::fmt::{Debug, Display};
 
 use bitflags::bitflags;
 use ironrdp_core::{
-    cast_length, ensure_fixed_part_size, ensure_size, invalid_field_err, invalid_field_err_with_source,
-    unsupported_value_err, DecodeError, DecodeResult, EncodeResult, ReadCursor, WriteCursor,
+    DecodeError, DecodeResult, EncodeResult, ReadCursor, WriteCursor, cast_length, ensure_fixed_part_size, ensure_size,
+    invalid_field_err, invalid_field_err_with_source, unsupported_value_err,
 };
-use ironrdp_pdu::utils::{decode_string, encoded_str_len, from_utf16_bytes, write_string_to_cursor, CharacterSet};
-use ironrdp_pdu::{read_padding, write_padding, PduError};
+use ironrdp_pdu::utils::{CharacterSet, decode_string, encoded_str_len, from_utf16_bytes, write_string_to_cursor};
+use ironrdp_pdu::{PduError, read_padding, write_padding};
 use tracing::error;
 
 use super::esc::rpce;
@@ -92,7 +92,7 @@ impl VersionAndIdPdu {
                     "VersionAndIdPdu::decode",
                     "PacketId",
                     "invalid value"
-                ))
+                ));
             }
         };
 
@@ -154,9 +154,15 @@ impl ClientNameRequest {
 
     pub fn encode(&self, dst: &mut WriteCursor<'_>) -> EncodeResult<()> {
         ensure_size!(in: dst, size: self.size());
+
+        let encoded_computer_name_length = cast_length!(
+            "encoded computer name length",
+            encoded_str_len(self.computer_name(), self.unicode_flag().into(), true)
+        )?;
+
         dst.write_u32(self.unicode_flag().into());
         dst.write_u32(0); // // CodePage (4 bytes): it MUST be set to 0
-        dst.write_u32(encoded_str_len(self.computer_name(), self.unicode_flag().into(), true) as u32);
+        dst.write_u32(encoded_computer_name_length);
         write_string_to_cursor(dst, self.computer_name(), self.unicode_flag().into(), true)
     }
 
@@ -186,6 +192,10 @@ impl From<ClientNameRequestUnicodeFlag> for CharacterSet {
 }
 
 impl From<ClientNameRequestUnicodeFlag> for u32 {
+    #[expect(
+        clippy::as_conversions,
+        reason = "guarantees discriminant layout, and as is the only way to cast enum -> primitive"
+    )]
     fn from(val: ClientNameRequestUnicodeFlag) -> Self {
         val as u32
     }
@@ -238,7 +248,7 @@ impl CoreCapability {
                     "CoreCapability::decode",
                     "PacketId",
                     "invalid value"
-                ))
+                ));
             }
         };
 
@@ -294,8 +304,37 @@ impl Capabilities {
         this
     }
 
-    pub fn clone_inner(&mut self) -> Vec<CapabilityMessage> {
+    pub fn clone_inner(&self) -> Vec<CapabilityMessage> {
         self.0.clone()
+    }
+
+    pub fn clone_supported_by(&self, server_capability: &CoreCapability) -> Vec<CapabilityMessage> {
+        let mut capabilities = self
+            .0
+            .iter()
+            .copied()
+            .filter(|capability| {
+                capability.header.cap_type == CapabilityType::General
+                    || server_capability
+                        .capabilities
+                        .iter()
+                        .any(|server_capability| server_capability.header.cap_type == capability.header.cap_type)
+            })
+            .collect::<Vec<_>>();
+
+        let special_type_device_cap = capabilities
+            .iter()
+            .filter(|capability| capability.header.cap_type == CapabilityType::Smartcard)
+            .fold(0u32, |count, _| count.saturating_add(1));
+
+        for capability in capabilities.iter_mut() {
+            if let CapabilityData::General(general_capability) = &mut capability.capability_data {
+                general_capability.special_type_device_cap = special_type_device_cap;
+                break;
+            }
+        }
+
+        capabilities
     }
 
     pub fn add_smartcard(&mut self) {
@@ -305,6 +344,10 @@ impl Capabilities {
 
     pub fn add_drive(&mut self) {
         self.push(CapabilityMessage::new_drive());
+    }
+
+    pub fn add_printer(&mut self) {
+        self.push(CapabilityMessage::new_printer());
     }
 
     fn add_general(&mut self, special_type_device_cap: u32) {
@@ -394,6 +437,16 @@ impl CapabilityMessage {
         }
     }
 
+    /// Creates a new [`PRINTER_CAPS_SET`].
+    ///
+    /// [`PRINTER_CAPS_SET`]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpefs/28d2d0f8-f7c8-4c8a-94c2-cdf04ff60b7a
+    pub fn new_printer() -> Self {
+        Self {
+            header: CapabilityHeader::new_printer(),
+            capability_data: CapabilityData::Printer,
+        }
+    }
+
     fn encode(&self, dst: &mut WriteCursor<'_>) -> EncodeResult<()> {
         ensure_size!(in: dst, size: self.size());
         self.header.encode(dst)?;
@@ -431,7 +484,7 @@ impl CapabilityHeader {
     fn new_general() -> Self {
         Self {
             cap_type: CapabilityType::General,
-            length: (Self::SIZE + GeneralCapabilitySet::SIZE) as u16,
+            length: u16::try_from(Self::SIZE + GeneralCapabilitySet::SIZE).expect("value fits into u16"),
             version: GENERAL_CAPABILITY_VERSION_02,
         }
     }
@@ -439,7 +492,7 @@ impl CapabilityHeader {
     fn new_smartcard() -> Self {
         Self {
             cap_type: CapabilityType::Smartcard,
-            length: Self::SIZE as u16,
+            length: u16::try_from(Self::SIZE).expect("value fits into u16"),
             version: SMARTCARD_CAPABILITY_VERSION_01,
         }
     }
@@ -447,8 +500,16 @@ impl CapabilityHeader {
     fn new_drive() -> Self {
         Self {
             cap_type: CapabilityType::Drive,
-            length: Self::SIZE as u16,
+            length: u16::try_from(Self::SIZE).expect("value fits into u16"),
             version: DRIVE_CAPABILITY_VERSION_02,
+        }
+    }
+
+    fn new_printer() -> Self {
+        Self {
+            cap_type: CapabilityType::Printer,
+            length: u16::try_from(Self::SIZE).expect("value fits into u16"),
+            version: PRINTER_CAPABILITY_VERSION_01,
         }
     }
 
@@ -490,6 +551,10 @@ enum CapabilityType {
 }
 
 impl From<CapabilityType> for u16 {
+    #[expect(
+        clippy::as_conversions,
+        reason = "guarantees discriminant layout, and as is the only way to cast enum -> primitive"
+    )]
     fn from(cap_type: CapabilityType) -> Self {
         cap_type as u16
     }
@@ -501,6 +566,36 @@ pub const GENERAL_CAPABILITY_VERSION_02: u32 = 0x0000_0002;
 pub const SMARTCARD_CAPABILITY_VERSION_01: u32 = 0x0000_0001;
 /// DRIVE_CAPABILITY_VERSION_02
 pub const DRIVE_CAPABILITY_VERSION_02: u32 = 0x0000_0002;
+/// PRINTER_CAPABILITY_VERSION_01
+///
+/// Windows hosts accept v1 and v2 here; v1 is the lowest-common-denominator
+/// and has no additional body, which is the usual choice for virtual printers.
+pub const PRINTER_CAPABILITY_VERSION_01: u32 = 0x0000_0001;
+
+/// [MS-RDPEPC 2.2.2.3] RDPDR_PRINTER_ANNOUNCE flag: ASCII encoding for names.
+///
+/// [2.2.2.3]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpepc/2057a02f-57d5-47db-9a32-e337ac3f50e9
+pub const RDPDR_PRINTER_ANNOUNCE_FLAG_ASCII: u32 = 0x0000_0001;
+/// [MS-RDPEPC 2.2.2.3] RDPDR_PRINTER_ANNOUNCE flag: this printer is the default.
+pub const RDPDR_PRINTER_ANNOUNCE_FLAG_DEFAULTPRINTER: u32 = 0x0000_0002;
+/// [MS-RDPEPC 2.2.2.3] RDPDR_PRINTER_ANNOUNCE flag: the printer is a network printer.
+pub const RDPDR_PRINTER_ANNOUNCE_FLAG_NETWORKPRINTER: u32 = 0x0000_0004;
+/// [MS-RDPEPC 2.2.2.3] RDPDR_PRINTER_ANNOUNCE flag: the printer is a Terminal Services printer.
+pub const RDPDR_PRINTER_ANNOUNCE_FLAG_TSPRINTER: u32 = 0x0000_0008;
+/// [MS-RDPEPC 2.2.2.3] RDPDR_PRINTER_ANNOUNCE flag: the server should expect XPS output.
+pub const RDPDR_PRINTER_ANNOUNCE_FLAG_XPSFORMAT: u32 = 0x0000_0010;
+
+/// Default server-side printer driver announced for PostScript virtual printers.
+///
+/// `MS Publisher Imagesetter` matches FreeRDP's default CUPS printer driver
+/// for PostScript redirection. If a target host does not have this driver
+/// installed, callers can use the explicit-driver helpers to advertise a
+/// different server-side driver.
+pub const DEFAULT_PRINTER_DRIVER_NAME: &str = "MS Publisher Imagesetter";
+/// Server-side PDF printer driver used by the macOS 14+ printer default.
+///
+/// The target Windows host still needs this driver installed.
+pub const MICROSOFT_PRINT_TO_PDF_DRIVER_NAME: &str = "Microsoft Print to PDF";
 
 impl TryFrom<u16> for CapabilityType {
     type Error = DecodeError;
@@ -699,6 +794,8 @@ bitflags! {
             | Self::RDPDR_IRP_MJ_DIRECTORY_CONTROL.bits()
             | Self::RDPDR_IRP_MJ_LOCK_CONTROL.bits();
 
+
+        const _ = !0;
     }
 }
 
@@ -713,6 +810,8 @@ bitflags! {
         const RDPDR_CLIENT_DISPLAY_NAME_PDU = 0x0000_0002;
         /// Allow the server to send a Server User Logged On packet.
         const RDPDR_USER_LOGGEDON_PDU = 0x0000_0004;
+
+        const _ = !0;
     }
 }
 
@@ -725,6 +824,8 @@ bitflags! {
         /// Allows the server to send multiple simultaneous read or write requests
         /// on the same file from a redirected file system.
         const ENABLE_ASYNCIO = 0x0000_0001;
+
+        const _ = !0;
     }
 }
 
@@ -736,6 +837,7 @@ bitflags! {
 ///
 /// [Server Client ID Confirm (section 2.2.2.6)]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpefs/bbbb9666-6994-4cf6-8e65-0d46eb319c6e
 /// [2.2.2.3]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpefs/d6fe6d1b-c145-4a6f-99aa-4fe3cdcea398
+pub const VERSION_MINOR_RDP51: u16 = 0x0005;
 pub const VERSION_MINOR_12: u16 = 0x000C;
 pub const VERSION_MAJOR: u16 = 0x0001;
 
@@ -782,6 +884,46 @@ impl ClientDeviceListAnnounce {
     }
 }
 
+/// [2.2.3.2] Client Device List Remove (DR_DEVICELIST_REMOVE)
+///
+/// [2.2.3.2]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpefs/13bd4c0a-e674-47a5-b317-50a835defb55
+#[derive(Debug, PartialEq, Clone)]
+pub struct ClientDeviceListRemove {
+    pub device_list: Vec<u32>,
+}
+
+impl ClientDeviceListRemove {
+    const FIXED_PART_SIZE: usize = size_of::<u32>(); // DeviceCount
+
+    pub(crate) fn remove_device(device_id: u32) -> Self {
+        Self {
+            device_list: vec![device_id],
+        }
+    }
+
+    pub fn encode(&self, dst: &mut WriteCursor<'_>) -> EncodeResult<()> {
+        dst.write_u32(cast_length!(
+            "ClientDeviceListRemove",
+            "DeviceCount",
+            self.device_list.len()
+        )?);
+
+        for dev in self.device_list.iter() {
+            dst.write_u32(*dev)
+        }
+
+        Ok(())
+    }
+
+    pub fn name(&self) -> &'static str {
+        "DR_DEVICELIST_REMOVE"
+    }
+
+    pub fn size(&self) -> usize {
+        Self::FIXED_PART_SIZE + self.device_list.len() * size_of::<u32>()
+    }
+}
+
 #[derive(Debug, PartialEq, Clone)]
 pub struct Devices(Vec<DeviceAnnounceHeader>);
 
@@ -796,6 +938,32 @@ impl Devices {
 
     pub fn add_drive(&mut self, device_id: u32, name: String) {
         self.push(DeviceAnnounceHeader::new_drive(device_id, name));
+    }
+
+    /// Announce a virtual printer device to the server.
+    ///
+    /// Uses sensible defaults for web-client / virtual-printer scenarios:
+    /// flagged as the session's default printer, empty PnP name (so the
+    /// server resolves the driver from `DriverName`), and
+    /// [`DEFAULT_PRINTER_DRIVER_NAME`] as the PostScript driver.
+    /// See [`DeviceAnnounceHeader::new_printer`] for the rationale.
+    /// Callers needing a different driver should use
+    /// [`DeviceAnnounceHeader::new_printer_with_driver`].
+    pub fn add_printer(&mut self, device_id: u32, print_name: String) {
+        self.add_printer_with_driver(device_id, print_name, DEFAULT_PRINTER_DRIVER_NAME.to_owned());
+    }
+
+    /// Announce a virtual printer device with an explicit server-side driver.
+    pub fn add_printer_with_driver(&mut self, device_id: u32, print_name: String, driver_name: String) {
+        self.push(DeviceAnnounceHeader::new_printer_with_driver(
+            device_id,
+            print_name,
+            driver_name,
+        ));
+    }
+
+    pub fn remove_device(&mut self, device_id: u32) -> Option<u32> {
+        self.remove(device_id)
     }
 
     /// Returns the [`DeviceType`] for the given device ID.
@@ -815,7 +983,19 @@ impl Devices {
         self.0.push(device);
     }
 
-    pub fn clone_inner(&mut self) -> Vec<DeviceAnnounceHeader> {
+    fn remove(&mut self, device: u32) -> Option<u32> {
+        Some(
+            self.0
+                .remove(
+                    self.0
+                        .iter()
+                        .position(|d: &DeviceAnnounceHeader| d.device_id == device)?,
+                )
+                .device_id,
+        )
+    }
+
+    pub fn clone_inner(&self) -> Vec<DeviceAnnounceHeader> {
         self.0.clone()
     }
 }
@@ -869,6 +1049,132 @@ impl DeviceAnnounceHeader {
         }
     }
 
+    /// Construct a printer announce with sensible defaults; see
+    /// [`Devices::add_printer`] for the policy. Callers with custom
+    /// driver requirements should use
+    /// [`Self::new_printer_with_driver`].
+    pub fn new_printer(device_id: u32, print_name: String) -> Self {
+        // `MS Publisher Imagesetter` matches FreeRDP's default CUPS
+        // PostScript printer driver, so the announce resolves without
+        // needing `UseUniversalPrinterDriverFirst` or the XPS Services
+        // feature on hosts where that driver is installed.
+        //
+        // Trade-off: the server's spooler emits PostScript (not XPS) for
+        // jobs on this queue, so consumers of
+        // [`RdpdrBackend::handle_printer_io_request`] need a PostScript-to-PDF
+        // pipeline (e.g. Ghostscript). Print bytes are passed through
+        // verbatim; IronRDP itself is format-agnostic.
+        Self::new_printer_with_driver(device_id, print_name, DEFAULT_PRINTER_DRIVER_NAME.to_owned())
+    }
+
+    /// Construct a printer announce with an explicit driver name.
+    ///
+    /// `driver_name` is used by the server to locate a print-driver
+    /// package. [`DEFAULT_PRINTER_DRIVER_NAME`] is the default used by
+    /// [`Self::new_printer`]. Other commonly-shipping drivers:
+    /// `"Microsoft XPS Document Writer"` (XPS; may need
+    /// `UseUniversalPrinterDriverFirst` to fall back to Easy Print when
+    /// the v3 variant isn't installed), `"Microsoft Print to PDF"`
+    /// (Windows 10+), and `"Generic / Text Only"` (all versions).
+    ///
+    /// Do not pass `"Remote Desktop Easy Print"`; it's a server-side-only
+    /// substitute driver and some Windows builds silently drop announces
+    /// that name it directly.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the encoded UTF-16LE of any name field exceeds
+    /// `u32::MAX` bytes. Real printer names are well under 200 bytes,
+    /// so this is unreachable in practice.
+    pub fn new_printer_with_driver(device_id: u32, print_name: String, driver_name: String) -> Self {
+        // [MS-RDPEPC 2.2.2.3] RDPDR_PRINTER_ANNOUNCE device_data layout:
+        //   Flags            u32 LE
+        //   CodePage         u32 LE   (reserved; MUST be ignored)
+        //   PnPNameLen       u32 LE   (bytes, includes trailing UTF-16 NUL)
+        //   DriverNameLen    u32 LE   (bytes, includes trailing UTF-16 NUL)
+        //   PrintNameLen     u32 LE   (bytes, includes trailing UTF-16 NUL)
+        //   CachedFieldsLen  u32 LE
+        //   PnPName          UTF-16LE, NUL-terminated
+        //   DriverName       UTF-16LE, NUL-terminated
+        //   PrintName        UTF-16LE, NUL-terminated
+        //   CachedFields     opaque bytes
+        //
+        // FreeRDP leaves PnPName empty for this PostScript path and lets the
+        // server resolve the queue from DriverName + PrintName. Matching that
+        // behavior avoids exercising server-side PnP-name edge cases.
+        //
+        // [2.2.2.3]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpepc/2057a02f-57d5-47db-9a32-e337ac3f50e9
+
+        let driver_name_bytes = utf16le_with_nul(&driver_name);
+        let print_name_bytes = utf16le_with_nul(&print_name);
+
+        // [MS-RDPEPC 2.2.2.3] Flags. We match FreeRDP's PostScript
+        // redirection behavior: mark the queue as the session default and as
+        // a network printer. We intentionally leave the others off:
+        //  - XPSFORMAT (0x10): advertises *client* XPS-consumption support;
+        //    our driver is PostScript so this is irrelevant and could nudge
+        //    mixed-driver hosts toward the XPS path.
+        //  - TSPRINTER (0x08): "printer is from a previous terminal server
+        //    session" (i.e. nested-hop re-redirection). We're a first-hop
+        //    client, so setting it would be a lie.
+        let flags: u32 = RDPDR_PRINTER_ANNOUNCE_FLAG_DEFAULTPRINTER | RDPDR_PRINTER_ANNOUNCE_FLAG_NETWORKPRINTER;
+        let code_page: u32 = 0;
+        let pnp_name_len: u32 = 0;
+        let cached_fields_len: u32 = 0;
+
+        let mut device_data = Vec::with_capacity(
+            4 /* Flags */
+                + 4 /* CodePage */
+                + 4 /* PnPNameLen */
+                + 4 /* DriverNameLen */
+                + 4 /* PrintNameLen */
+                + 4 /* CachedFieldsLen */
+                + driver_name_bytes.len()
+                + print_name_bytes.len(),
+        );
+        device_data.extend_from_slice(&flags.to_le_bytes());
+        device_data.extend_from_slice(&code_page.to_le_bytes());
+        device_data.extend_from_slice(&pnp_name_len.to_le_bytes());
+        device_data.extend_from_slice(
+            &u32::try_from(driver_name_bytes.len())
+                .expect("DriverName length fits in u32")
+                .to_le_bytes(),
+        );
+        device_data.extend_from_slice(
+            &u32::try_from(print_name_bytes.len())
+                .expect("PrintName length fits in u32")
+                .to_le_bytes(),
+        );
+        device_data.extend_from_slice(&cached_fields_len.to_le_bytes());
+        device_data.extend_from_slice(&driver_name_bytes);
+        device_data.extend_from_slice(&print_name_bytes);
+
+        return Self {
+            device_type: DeviceType::Print,
+            device_id,
+            // Per spec: when DeviceDataLength is non-zero PreferredDosName
+            // is ignored, but it still needs a value that wouldn't trip
+            // the character validator (forbidden: < > " / \ |; colon only
+            // at end). "PRN1" is the conventional choice for the first
+            // redirected printer.
+            preferred_dos_name: PreferredDosName("PRN1".to_owned()),
+            device_data,
+        };
+
+        fn utf16le_with_nul(s: &str) -> Vec<u8> {
+            let mut out = Vec::with_capacity((s.len() + 1) * 2 /* 2 bytes per UTF-16 unit */);
+            for unit in s.encode_utf16() {
+                out.extend_from_slice(&unit.to_le_bytes());
+            }
+            out.extend_from_slice(&[0, 0] /* UTF-16 NUL terminator */);
+            out
+        }
+    }
+
+    pub(crate) fn device_type(&self) -> DeviceType {
+        self.device_type
+    }
+
     fn encode(&self, dst: &mut WriteCursor<'_>) -> EncodeResult<()> {
         dst.write_u32(self.device_type.into());
         dst.write_u32(self.device_id);
@@ -910,7 +1216,9 @@ impl PreferredDosName {
     fn format(&self) -> String {
         let mut name: &str = &self.0;
         if name.len() > 7 {
-            name = &name[..7];
+            name = name
+                .get(..7)
+                .expect("index is guaranteed to be on a UTF-8 boundary for a string of ASCII characters");
         }
         format!("{name:\x00<8}")
     }
@@ -932,6 +1240,10 @@ pub enum DeviceType {
 }
 
 impl From<DeviceType> for u32 {
+    #[expect(
+        clippy::as_conversions,
+        reason = "guarantees discriminant layout, and as is the only way to cast enum -> primitive"
+    )]
     fn from(device_type: DeviceType) -> Self {
         device_type as u32
     }
@@ -1153,6 +1465,10 @@ impl TryFrom<u32> for MajorFunction {
 }
 
 impl From<MajorFunction> for u32 {
+    #[expect(
+        clippy::as_conversions,
+        reason = "guarantees discriminant layout, and as is the only way to cast enum -> primitive"
+    )]
     fn from(major_function: MajorFunction) -> Self {
         major_function as u32
     }
@@ -1192,12 +1508,6 @@ impl From<u32> for MinorFunction {
 impl From<MinorFunction> for u32 {
     fn from(minor_function: MinorFunction) -> Self {
         minor_function.0
-    }
-}
-
-impl From<MinorFunction> for u8 {
-    fn from(minor_function: MinorFunction) -> Self {
-        minor_function.0 as u8
     }
 }
 
@@ -1271,47 +1581,6 @@ pub struct DeviceControlResponse {
     ///
     /// [here]: https://github.com/FreeRDP/FreeRDP/blob/511444a65e7aa2f537c5e531fa68157a50c1bd4d/channels/drive/client/drive_main.c#L677-L684
     pub output_buffer: Option<Box<dyn rpce::Encode>>,
-}
-
-impl PartialEq for DeviceControlResponse {
-    fn eq(&self, other: &Self) -> bool {
-        if (self.device_io_reply != other.device_io_reply)
-            || (self.output_buffer.is_some() != other.output_buffer.is_some())
-        {
-            return false;
-        }
-
-        // If both are `None`, they are equal.
-        if self.output_buffer.is_none() && other.output_buffer.is_none() {
-            return true;
-        }
-
-        // device_io_reply is equal and both output_buffers are Some
-
-        // If the sizes are different, the buffers are not equal.
-        let self_size = self.output_buffer.as_ref().unwrap().size();
-        let other_size = other.output_buffer.as_ref().unwrap().size();
-        if self_size != other_size {
-            return false;
-        }
-
-        // Sizes are the same. Last check is to encode the output buffers and compare the encoded bytes directly.
-        let mut self_buf = vec![0u8; self_size];
-        let mut other_buf = vec![0u8; other_size];
-        self.output_buffer
-            .as_ref()
-            .unwrap()
-            .encode(&mut WriteCursor::new(self_buf.as_mut_slice()))
-            .unwrap();
-        other
-            .output_buffer
-            .as_ref()
-            .unwrap()
-            .encode(&mut WriteCursor::new(other_buf.as_mut_slice()))
-            .unwrap();
-
-        self_buf == other_buf
-    }
 }
 
 impl DeviceControlResponse {
@@ -1536,6 +1805,49 @@ impl From<ServerDriveLockControlRequest> for ServerDriveIoRequest {
     }
 }
 
+/// Printer-targeted IRP (subset of [MS-RDPEFS] 2.2.1.4 that virtual printers care about).
+///
+/// A printer device sees open/write/close on the print-job path: the server
+/// opens a file handle against the virtual device (Create), streams print-job
+/// bytes into it (Write, possibly many times), and then closes the handle when
+/// the job is finished (Close). Device-control requests are handled directly by
+/// the RDPDR SVC processor before a backend is called.
+#[derive(Debug, PartialEq, Clone)]
+pub enum PrinterIoRequest {
+    /// Server opened the virtual printer; answer with a [`DeviceCreateResponse`]
+    /// that stamps a backend-assigned `file_id` and `FILE_OPENED`.
+    Create(DeviceCreateRequest),
+    /// Server pushed print-job bytes into the opened handle; answer with a
+    /// [`DeviceWriteResponse`] echoing the request length.
+    Write(DeviceWriteRequest),
+    /// Server finalized the print job; answer with a [`DeviceCloseResponse`]
+    /// and finalize whatever document buffer the backend accumulated.
+    Close(DeviceCloseRequest),
+}
+
+impl PrinterIoRequest {
+    pub fn decode(dev_io_req: DeviceIoRequest, src: &mut ReadCursor<'_>) -> DecodeResult<Self> {
+        match dev_io_req.major_function {
+            MajorFunction::Create => Ok(Self::Create(DeviceCreateRequest::decode(dev_io_req, src)?)),
+            MajorFunction::Write => Ok(Self::Write(DeviceWriteRequest::decode(dev_io_req, src)?)),
+            MajorFunction::Close => Ok(Self::Close(DeviceCloseRequest::decode(dev_io_req))),
+            _ => Err(invalid_field_err!(
+                "PrinterIoRequest::decode",
+                "MajorFunction",
+                "unsupported value"
+            )),
+        }
+    }
+
+    pub fn into_device_io_request(self) -> DeviceIoRequest {
+        match self {
+            Self::Create(req) => req.device_io_request,
+            Self::Write(req) => req.device_io_request,
+            Self::Close(req) => req.device_io_request,
+        }
+    }
+}
+
 /// [2.2.3.3.1] Server Create Drive Request (DR_DRIVE_CREATE_REQ)
 /// and [2.2.1.4.1] Device Create Request (DR_CREATE_REQ)
 ///
@@ -1563,13 +1875,13 @@ impl DeviceCreateRequest {
                                  + 4  // CreateOptions
                                  + 4; // PathLength
 
-    fn decode(dev_io_req: DeviceIoRequest, src: &mut ReadCursor<'_>) -> DecodeResult<Self> {
+    pub fn decode(dev_io_req: DeviceIoRequest, src: &mut ReadCursor<'_>) -> DecodeResult<Self> {
         ensure_size!(ctx: "DeviceCreateRequest", in: src, size: Self::FIXED_PART_SIZE);
         let desired_access = DesiredAccess::from_bits_retain(src.read_u32());
         let allocation_size = src.read_u64();
         let file_attributes = FileAttributes::from_bits_retain(src.read_u32());
         let shared_access = SharedAccess::from_bits_retain(src.read_u32());
-        let create_disposition = CreateDisposition::from_bits_retain(src.read_u32());
+        let create_disposition = CreateDisposition::from(src.read_u32());
         let create_options = CreateOptions::from_bits_retain(src.read_u32());
         let path_length: usize = cast_length!("DeviceCreateRequest", "path_length", src.read_u32())?;
 
@@ -1651,6 +1963,8 @@ bitflags! {
         const GENERIC_WRITE = 0x40000000;
         /// This value indicates a request for the following combination of access flags listed above: FILE_READ_DATA| FILE_READ_ATTRIBUTES| FILE_READ_EA| SYNCHRONIZE| READ_CONTROL.
         const GENERIC_READ = 0x80000000;
+
+        const _ = !0;
     }
 }
 
@@ -1693,24 +2007,41 @@ bitflags! {
         const FILE_SHARE_READ = 0x00000001;
         const FILE_SHARE_WRITE = 0x00000002;
         const FILE_SHARE_DELETE = 0x00000004;
+
+        const _ = !0;
     }
 }
 
-bitflags! {
-    /// Defined in [2.2.13] SMB2 CREATE Request
-    ///
-    /// See FreeRDP's [drive_file.c] for context about how these should be interpreted.
-    ///
-    /// [2.2.13]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-smb2/e8fb45c1-a03d-44ca-b7ae-47385cfd7997
-    /// [drive_file.c]: https://github.com/FreeRDP/FreeRDP/blob/511444a65e7aa2f537c5e531fa68157a50c1bd4d/channels/drive/client/drive_file.c#L207
-    #[derive(PartialEq, Eq, Debug, Clone)]
-    pub struct CreateDisposition: u32 {
-        const FILE_SUPERSEDE = 0x00000000;
-        const FILE_OPEN = 0x00000001;
-        const FILE_CREATE = 0x00000002;
-        const FILE_OPEN_IF = 0x00000003;
-        const FILE_OVERWRITE = 0x00000004;
-        const FILE_OVERWRITE_IF = 0x00000005;
+/// Defined in [2.2.13] SMB2 CREATE Request
+///
+/// Mutually exclusive disposition values (0 through 5), not combinable bit flags.
+/// Modeled as a newtype for infallible parsing and round-trip correctness.
+///
+/// See FreeRDP's [drive_file.c] for context about how these should be interpreted.
+///
+/// [2.2.13]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-smb2/e8fb45c1-a03d-44ca-b7ae-47385cfd7997
+/// [drive_file.c]: https://github.com/FreeRDP/FreeRDP/blob/511444a65e7aa2f537c5e531fa68157a50c1bd4d/channels/drive/client/drive_file.c#L207
+#[derive(Debug, PartialEq, Eq, Clone, Copy)]
+pub struct CreateDisposition(u32);
+
+impl CreateDisposition {
+    pub const FILE_SUPERSEDE: Self = Self(0x00000000);
+    pub const FILE_OPEN: Self = Self(0x00000001);
+    pub const FILE_CREATE: Self = Self(0x00000002);
+    pub const FILE_OPEN_IF: Self = Self(0x00000003);
+    pub const FILE_OVERWRITE: Self = Self(0x00000004);
+    pub const FILE_OVERWRITE_IF: Self = Self(0x00000005);
+}
+
+impl From<u32> for CreateDisposition {
+    fn from(value: u32) -> Self {
+        Self(value)
+    }
+}
+
+impl From<CreateDisposition> for u32 {
+    fn from(value: CreateDisposition) -> Self {
+        value.0
     }
 }
 
@@ -1741,6 +2072,8 @@ bitflags! {
         const FILE_OPEN_REPARSE_POINT = 0x00200000;
         const FILE_OPEN_NO_RECALL = 0x00400000;
         const FILE_OPEN_FOR_FREE_SPACE_QUERY = 0x00800000;
+
+        const _ = !0;
     }
 }
 
@@ -1788,6 +2121,8 @@ bitflags! {
         const FILE_OPENED = 0x00000001;
         /// An existing file was overwritten.
         const FILE_OVERWRITTEN = 0x00000003;
+
+        const _ = !0;
     }
 }
 
@@ -2609,7 +2944,7 @@ impl ServerDriveQueryDirectoryRequest {
                     "ServerDriveQueryDirectoryRequest::decode",
                     "file_info_class_lvl",
                     "received invalid level"
-                ))
+                ));
             }
         }
 
@@ -2680,11 +3015,7 @@ impl ClientDriveQueryDirectoryResponse {
         dst.write_u32(cast_length!(
             "ClientDriveQueryDirectoryResponse",
             "length",
-            if self.buffer.is_some() {
-                self.buffer.as_ref().unwrap().size()
-            } else {
-                0
-            }
+            self.buffer.as_ref().map_or(0, |buf| buf.size())
         )?);
         if let Some(buffer) = &self.buffer {
             buffer.encode(dst)?;
@@ -2737,7 +3068,7 @@ impl ServerDriveQueryVolumeInformationRequest {
                     "ServerDriveQueryVolumeInformationRequest::decode",
                     "fs_info_class_lvl",
                     "received invalid level"
-                ))
+                ));
             }
         }
 
@@ -3040,6 +3371,8 @@ bitflags! {
         const FILE_SUPPORT_INTEGRITY_STREAMS = 0x04000000;
         const FILE_SUPPORTS_BLOCK_REFCOUNTING = 0x08000000;
         const FILE_SUPPORTS_SPARSE_VDL = 0x10000000;
+
+        const _ = !0;
     }
 }
 
@@ -3061,6 +3394,8 @@ bitflags! {
         const FILE_CHARACTERISTIC_WEBDAV_DEVICE = 0x00002000;
         const FILE_DEVICE_ALLOW_APPCONTAINER_TRAVERSAL = 0x00020000;
         const FILE_PORTABLE_DEVICE = 0x0004000;
+
+        const _ = !0;
     }
 }
 
@@ -3097,11 +3432,7 @@ impl ClientDriveQueryVolumeInformationResponse {
         dst.write_u32(cast_length!(
             "ClientDriveQueryVolumeInformationResponse",
             "length",
-            if self.buffer.is_some() {
-                self.buffer.as_ref().unwrap().size()
-            } else {
-                0
-            }
+            self.buffer.as_ref().map_or(0, |buf| buf.size())
         )?);
         if let Some(buffer) = &self.buffer {
             buffer.encode(dst)?;
@@ -3288,7 +3619,7 @@ impl ServerDriveSetInformationRequest {
                     "ServerDriveSetInformationRequest::decode",
                     "file_information_class_level",
                     "received invalid level"
-                ))
+                ));
             }
         };
 

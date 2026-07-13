@@ -4,20 +4,19 @@
 
 extern crate alloc;
 
+use core::any::TypeId;
+
 use alloc::boxed::Box;
-use alloc::collections::BTreeMap;
 use alloc::string::String;
 use alloc::vec::Vec;
-use core::any::TypeId;
 
 use pdu::DrdynvcDataPdu;
 
-use crate::alloc::borrow::ToOwned as _;
 // Re-export ironrdp_pdu crate for convenience
 #[rustfmt::skip] // do not re-order this pub use
 pub use ironrdp_pdu;
-use ironrdp_core::{assert_obj_safe, cast_length, encode_vec, other_err, AsAny, Encode, EncodeResult};
-use ironrdp_pdu::{decode_err, pdu_other_err, PduResult};
+use ironrdp_core::{AsAny, Encode, EncodeResult, assert_obj_safe, cast_length, encode_vec, other_err};
+use ironrdp_pdu::{PduResult, decode_err};
 use ironrdp_svc::SvcMessage;
 
 mod complete_data;
@@ -73,7 +72,9 @@ pub fn encode_dvc_messages(
 
         while off < total_length {
             let first = off == 0;
-            let remaining_length = total_length.checked_sub(off).unwrap();
+
+            #[expect(clippy::missing_panics_doc, reason = "unreachable panic (checked underflow)")]
+            let remaining_length = total_length.checked_sub(off).expect("never overflow");
             let size = core::cmp::min(remaining_length, DrdynvcDataPdu::MAX_DATA_SIZE);
             let end = off
                 .checked_add(size)
@@ -104,17 +105,29 @@ pub struct DynamicVirtualChannel {
     complete_data: CompleteData,
     /// The channel ID assigned by the server.
     ///
-    /// This field is `None` until the server assigns a channel ID.
+    /// `Some` only after [`DynamicVirtualChannel::start`] has succeeded. This invariant
     channel_id: Option<DynamicChannelId>,
 }
 
+impl Drop for DynamicVirtualChannel {
+    fn drop(&mut self) {
+        if let Some(id) = self.channel_id {
+            self.channel_processor.close(id);
+        }
+    }
+}
+
 impl DynamicVirtualChannel {
-    fn new<T: DvcProcessor + 'static>(handler: T) -> Self {
+    fn from_boxed(processor: Box<dyn DvcProcessor + Send>) -> Self {
         Self {
-            channel_processor: Box::new(handler),
+            channel_processor: processor,
             complete_data: CompleteData::new(),
             channel_id: None,
         }
+    }
+
+    fn processor_type_id(&self) -> TypeId {
+        self.channel_processor.as_any().type_id()
     }
 
     pub fn is_open(&self) -> bool {
@@ -129,12 +142,10 @@ impl DynamicVirtualChannel {
         self.channel_processor.as_any().downcast_ref()
     }
 
-    fn start(&mut self) -> PduResult<Vec<DvcMessage>> {
-        if let Some(channel_id) = self.channel_id {
-            self.channel_processor.start(channel_id)
-        } else {
-            Err(pdu_other_err!("DynamicVirtualChannel::start", "channel ID not set"))
-        }
+    fn start(&mut self, channel_id: DynamicChannelId) -> PduResult<Vec<DvcMessage>> {
+        let messages = self.channel_processor.start(channel_id)?;
+        self.channel_id = Some(channel_id);
+        Ok(messages)
     }
 
     fn process(&mut self, pdu: DrdynvcDataPdu) -> PduResult<Vec<DvcMessage>> {
@@ -152,77 +163,51 @@ impl DynamicVirtualChannel {
     }
 }
 
-struct DynamicChannelSet {
-    channels: BTreeMap<DynamicChannelName, DynamicVirtualChannel>,
-    name_to_channel_id: BTreeMap<DynamicChannelName, DynamicChannelId>,
-    channel_id_to_name: BTreeMap<DynamicChannelId, DynamicChannelName>,
-    type_id_to_name: BTreeMap<TypeId, DynamicChannelName>,
+#[derive(Debug, Clone, Copy)]
+pub struct DynamicChannelRef<'a, T> {
+    channel_id: DynamicChannelId,
+    processor: &'a T,
 }
 
-impl DynamicChannelSet {
-    #[inline]
-    fn new() -> Self {
-        Self {
-            channels: BTreeMap::new(),
-            name_to_channel_id: BTreeMap::new(),
-            channel_id_to_name: BTreeMap::new(),
-            type_id_to_name: BTreeMap::new(),
-        }
+impl<T> DynamicChannelRef<'_, T> {
+    pub fn channel_id(&self) -> DynamicChannelId {
+        self.channel_id
+    }
+}
+
+impl<'a, T: DvcProcessor> DynamicChannelRef<'a, T> {
+    fn new(channel_id: u32, processor: &'a T) -> Self {
+        Self { channel_id, processor }
     }
 
-    fn insert<T: DvcProcessor + 'static>(&mut self, channel: T) -> Option<DynamicVirtualChannel> {
-        let name = channel.channel_name().to_owned();
-        self.type_id_to_name.insert(TypeId::of::<T>(), name.clone());
-        self.channels.insert(name, DynamicVirtualChannel::new(channel))
+    pub fn processor(&self) -> &'a T {
+        self.processor
+    }
+}
+
+#[derive(Debug)]
+pub struct DynamicChannelMut<'a, T> {
+    channel_id: DynamicChannelId,
+    processor: &'a mut T,
+}
+
+impl<T> DynamicChannelMut<'_, T> {
+    pub fn channel_id(&self) -> DynamicChannelId {
+        self.channel_id
+    }
+}
+
+impl<'a, T: DvcProcessor> DynamicChannelMut<'a, T> {
+    fn new(channel_id: u32, processor: &'a mut T) -> Self {
+        Self { channel_id, processor }
     }
 
-    fn attach_channel_id(&mut self, name: DynamicChannelName, id: DynamicChannelId) -> Option<DynamicChannelId> {
-        self.channel_id_to_name.insert(id, name.clone());
-        self.name_to_channel_id.insert(name.clone(), id);
-        let dvc = self.get_by_channel_name_mut(&name)?;
-        let old_id = dvc.channel_id;
-        dvc.channel_id = Some(id);
-        old_id
+    pub fn processor(&self) -> &T {
+        self.processor
     }
 
-    fn get_by_type_id(&self, type_id: TypeId) -> Option<&DynamicVirtualChannel> {
-        self.type_id_to_name
-            .get(&type_id)
-            .and_then(|name| self.channels.get(name))
-    }
-
-    fn get_by_channel_name(&self, name: &DynamicChannelName) -> Option<&DynamicVirtualChannel> {
-        self.channels.get(name)
-    }
-
-    fn get_by_channel_name_mut(&mut self, name: &DynamicChannelName) -> Option<&mut DynamicVirtualChannel> {
-        self.channels.get_mut(name)
-    }
-
-    fn get_by_channel_id(&self, id: DynamicChannelId) -> Option<&DynamicVirtualChannel> {
-        self.channel_id_to_name
-            .get(&id)
-            .and_then(|name| self.channels.get(name))
-    }
-
-    fn get_by_channel_id_mut(&mut self, id: DynamicChannelId) -> Option<&mut DynamicVirtualChannel> {
-        self.channel_id_to_name
-            .get(&id)
-            .and_then(|name| self.channels.get_mut(name))
-    }
-
-    fn remove_by_channel_id(&mut self, id: DynamicChannelId) -> Option<DynamicChannelId> {
-        if let Some(name) = self.channel_id_to_name.remove(&id) {
-            return self.name_to_channel_id.remove(&name);
-            // Channels are retained in the `self.channels` and `self.type_id_to_name` map to allow potential
-            // dynamic re-addition by the server.
-        }
-        None
-    }
-
-    #[inline]
-    fn values(&self) -> impl Iterator<Item = &DynamicVirtualChannel> {
-        self.channels.values()
+    pub fn processor_mut(&mut self) -> &mut T {
+        self.processor
     }
 }
 

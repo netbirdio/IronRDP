@@ -1,13 +1,10 @@
-use std::io;
-
 use bitflags::bitflags;
 use ironrdp_core::{
-    cast_length, ensure_fixed_part_size, ensure_size, invalid_field_err, Decode, DecodeResult, Encode, EncodeResult,
-    ReadCursor, WriteCursor,
+    Decode, DecodeResult, Encode, EncodeResult, ReadCursor, WriteCursor, cast_length, ensure_fixed_part_size,
+    ensure_size, invalid_field_err,
 };
-use num_derive::{FromPrimitive, ToPrimitive};
-use num_traits::{FromPrimitive as _, ToPrimitive as _};
-use thiserror::Error;
+use num_derive::FromPrimitive;
+use num_traits::FromPrimitive as _;
 
 const CLIENT_ENCRYPTION_METHODS_SIZE: usize = 4;
 const CLIENT_EXT_ENCRYPTION_METHODS_SIZE: usize = 4;
@@ -20,6 +17,7 @@ const SERVER_RANDOM_LEN: usize = 0x20;
 const MAX_SERVER_CERT_LEN: usize = 1024;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
 pub struct ClientSecurityData {
     pub encryption_methods: EncryptionMethod,
     pub ext_encryption_methods: u32,
@@ -73,6 +71,7 @@ impl<'de> Decode<'de> for ClientSecurityData {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
 pub struct ServerSecurityData {
     pub encryption_method: EncryptionMethod,
     pub encryption_level: EncryptionLevel,
@@ -100,11 +99,14 @@ impl Encode for ServerSecurityData {
         ensure_size!(in: dst, size: self.size());
 
         dst.write_u32(self.encryption_method.bits());
-        dst.write_u32(self.encryption_level.to_u32().unwrap());
+        dst.write_u32(self.encryption_level.as_u32());
 
         if self.encryption_method.is_empty() && self.encryption_level == EncryptionLevel::None {
             if self.server_random.is_some() || !self.server_cert.is_empty() {
-                Err(invalid_field_err!("serverRandom", "An encryption method and encryption level is none, but the server random or certificate is not empty"))
+                Err(invalid_field_err!(
+                    "serverRandom",
+                    "An encryption method and encryption level is none, but the server random or certificate is not empty"
+                ))
             } else {
                 Ok(())
             }
@@ -189,6 +191,7 @@ impl<'de> Decode<'de> for ServerSecurityData {
 
 bitflags! {
     #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+    #[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
     pub struct EncryptionMethod: u32 {
         const BIT_40 = 0x0000_0001;
         const BIT_128 = 0x0000_0002;
@@ -197,7 +200,8 @@ bitflags! {
     }
 }
 
-#[derive(Debug, Copy, Clone, PartialEq, Eq, FromPrimitive, ToPrimitive)]
+#[derive(Debug, Copy, Clone, PartialEq, Eq, FromPrimitive)]
+#[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
 pub enum EncryptionLevel {
     None = 0,
     Low = 1,
@@ -206,18 +210,12 @@ pub enum EncryptionLevel {
     Fips = 4,
 }
 
-#[derive(Debug, Error)]
-pub enum SecurityDataError {
-    #[error("IO error")]
-    IOError(#[from] io::Error),
-    #[error("invalid encryption methods field")]
-    InvalidEncryptionMethod,
-    #[error("invalid encryption level field")]
-    InvalidEncryptionLevel,
-    #[error("invalid server random length field: {0}")]
-    InvalidServerRandomLen(u32),
-    #[error("invalid input: {0}")]
-    InvalidInput(String),
-    #[error("invalid server certificate length: {0}")]
-    InvalidServerCertificateLen(u32),
+impl EncryptionLevel {
+    #[expect(
+        clippy::as_conversions,
+        reason = "guarantees discriminant layout, and as is the only way to cast enum -> primitive"
+    )]
+    fn as_u32(self) -> u32 {
+        self as u32
+    }
 }
