@@ -1,16 +1,19 @@
-use std::sync::Arc;
+use core::time::Duration;
+use std::sync::{Arc, mpsc};
 
 use ironrdp_dvc::encode_dvc_messages;
 use ironrdp_pdu::PduResult;
 use ironrdp_svc::{ChannelFlags, SvcMessage};
-use tokio::sync::{mpsc, Notify};
-use tracing::{error, info};
+use tokio::sync::Notify;
+use tracing::{debug, error};
 
 use crate::error::DvcPipeProxyError;
 use crate::message::RawDataDvcMessage;
 use crate::os_pipe::OsPipe;
 
 const IO_BUFFER_SIZE: usize = 1024 * 64; // 64K
+const INITIAL_RECONNECT_DELAY: Duration = Duration::from_millis(100);
+const MAX_RECONNECT_DELAY: Duration = Duration::from_secs(5);
 
 pub(crate) type OnWriteDvcMessage = Box<dyn Fn(u32, Vec<SvcMessage>) -> PduResult<()> + Send>;
 
@@ -23,38 +26,85 @@ pub(crate) struct WorkerCtx {
     pub(crate) channel_id: u32,
 }
 
-pub(crate) fn run_worker<P: OsPipe>(ctx: WorkerCtx) {
-    let _ = std::thread::spawn(move || {
+pub(crate) fn run_worker<P: OsPipe>(ctx: WorkerCtx) -> std::io::Result<()> {
+    let thread_name = format!("ironrdp-dvc-pipe-{}", ctx.channel_id);
+    let (startup_tx, startup_rx) = mpsc::sync_channel(1);
+
+    std::thread::Builder::new().name(thread_name).spawn(move || {
         let channel_name = ctx.channel_name.clone();
         let pipe_name = ctx.pipe_name.clone();
+        debug!(%channel_name, %pipe_name, "Starting DVC pipe proxy worker thread");
 
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .map_err(DvcPipeProxyError::Io);
-
-        let runtime = match runtime {
+        let runtime = match tokio::runtime::Builder::new_current_thread().enable_all().build() {
             Ok(runtime) => runtime,
             Err(error) => {
                 error!(
                     %channel_name,
                     %pipe_name,
-                    ?error,
-                    "DVC pipe proxy worker thread initialization failed."
+                    %error,
+                    "Failed to initialize DVC pipe proxy worker thread"
                 );
+                let _ = startup_tx.send(Err(error));
                 return;
             }
         };
 
-        if let Err(error) = runtime.block_on(worker::<P>(ctx)) {
+        let (async_tx, async_rx) = tokio::sync::mpsc::unbounded_channel();
+        let WorkerCtx {
+            on_write_dvc,
+            to_pipe_rx: std_rx,
+            abort_event,
+            pipe_name,
+            channel_name,
+            channel_id,
+        } = ctx;
+
+        let bridge_thread_name = format!("ironrdp-dvc-pipe-{channel_id}-bridge");
+        if let Err(error) = std::thread::Builder::new().name(bridge_thread_name).spawn(move || {
+            while let Ok(data) = std_rx.recv() {
+                if async_tx.send(data).is_err() {
+                    break; // Receiver dropped
+                }
+            }
+        }) {
             error!(
                 %channel_name,
                 %pipe_name,
-                ?error,
-                "DVC pipe proxy worker thread has failed."
+                %error,
+                "Failed to start DVC pipe proxy bridge thread"
             );
+            let _ = startup_tx.send(Err(error));
+            return;
         }
-    });
+
+        let ctx = BridgedWorkerCtx {
+            on_write_dvc,
+            to_pipe_rx: async_rx,
+            abort_event,
+            pipe_name,
+            channel_name,
+            channel_id,
+        };
+
+        if startup_tx.send(Ok(())).is_err() {
+            return;
+        }
+
+        debug!(
+            channel_name = %ctx.channel_name,
+            pipe_name = %ctx.pipe_name,
+            "Started DVC pipe proxy worker thread"
+        );
+        if let Err(error) = runtime.block_on(worker::<P>(ctx)) {
+            error!(?error, "DVC pipe proxy worker thread has failed");
+        }
+    })?;
+
+    startup_rx.recv().unwrap_or_else(|_| {
+        Err(std::io::Error::other(
+            "dvc pipe proxy worker stopped before startup completed",
+        ))
+    })
 }
 
 enum NextWorkerState {
@@ -62,17 +112,26 @@ enum NextWorkerState {
     Reconnect,
 }
 
-async fn process_client<P: OsPipe>(ctx: &mut WorkerCtx) -> Result<NextWorkerState, DvcPipeProxyError> {
+struct BridgedWorkerCtx {
+    on_write_dvc: OnWriteDvcMessage,
+    to_pipe_rx: tokio::sync::mpsc::UnboundedReceiver<Vec<u8>>,
+    abort_event: Arc<Notify>,
+    pipe_name: String,
+    channel_name: String,
+    channel_id: u32,
+}
+
+async fn process_client<P: OsPipe>(ctx: &mut BridgedWorkerCtx) -> Result<NextWorkerState, DvcPipeProxyError> {
     let pipe_name = &ctx.pipe_name;
     let channel_name = &ctx.channel_name;
 
     let mut pipe = tokio::select! {
         pipe = P::connect(pipe_name) => {
-            info!(%channel_name, %pipe_name,"DVC proxy worker thread has started.");
+            debug!(%channel_name, %pipe_name, "DVC proxy worker thread has started");
             pipe?
         }
         _ = ctx.abort_event.notified() => {
-            info!(%channel_name, %pipe_name, "DVC proxy worker thread has been aborted.");
+            debug!(%channel_name, %pipe_name, "DVC proxy worker thread has been aborted");
             return Ok(NextWorkerState::Abort);
         }
     };
@@ -86,14 +145,14 @@ async fn process_client<P: OsPipe>(ctx: &mut WorkerCtx) -> Result<NextWorkerStat
 
         tokio::select! {
             () = abort => {
-                info!(%channel_name, %pipe_name, "Received abort signal for DVC proxy worker thread.");
+                debug!(%channel_name, %pipe_name, "Received abort signal for DVC proxy worker thread");
                 return Ok(NextWorkerState::Abort);
             }
             read_bytes_result = read_pipe => {
                 let read_bytes = read_bytes_result?;
 
                 if read_bytes == 0 {
-                    info!(%channel_name, %pipe_name, "DVC proxy pipe returned EOF");
+                    debug!(%channel_name, %pipe_name, "DVC proxy pipe returned EOF");
 
                     // If client unexpectedly closed the connection, we should
                     // still be able to reconnect to same session.
@@ -115,7 +174,7 @@ async fn process_client<P: OsPipe>(ctx: &mut WorkerCtx) -> Result<NextWorkerStat
                 let data = match dvc_input {
                     Some(data) => data,
                     None => {
-                        info!(%channel_name, %pipe_name, "DVC mpsc channel returned EOF.");
+                        debug!(%channel_name, %pipe_name, "DVC mpsc channel returned EOF");
                         // Server DVC has been closed, there is no point in
                         // trying to reconnect.
                         return Ok(NextWorkerState::Abort);
@@ -125,29 +184,43 @@ async fn process_client<P: OsPipe>(ctx: &mut WorkerCtx) -> Result<NextWorkerStat
                 if let Err(error) = pipe.write_all(&data).await
                 {
                     error!(%channel_name, %pipe_name, ?error, "Failed to write to DVC pipe");
-                    continue;
+                    return Ok(NextWorkerState::Reconnect);
                 }
             }
         };
     }
 }
 
-async fn worker<P: OsPipe>(mut ctx: WorkerCtx) -> Result<(), DvcPipeProxyError> {
+async fn worker<P: OsPipe>(mut bridged_ctx: BridgedWorkerCtx) -> Result<(), DvcPipeProxyError> {
+    let mut reconnect_delay = INITIAL_RECONNECT_DELAY;
+
     loop {
-        match process_client::<P>(&mut ctx).await? {
-            NextWorkerState::Abort => {
-                info!(
-                    channel_name = %ctx.channel_name,
-                    pipe_name = %ctx.pipe_name,
-                    "Aborting DVC proxy worker thread."
+        match process_client::<P>(&mut bridged_ctx).await {
+            Err(error) => {
+                error!(
+                    channel_name = %bridged_ctx.channel_name,
+                    pipe_name = %bridged_ctx.pipe_name,
+                    ?error,
+                    retry_delay_ms = reconnect_delay.as_millis(),
+                    "DVC pipe proxy connection failed; retrying"
+                );
+                std::thread::sleep(reconnect_delay);
+                reconnect_delay = reconnect_delay.saturating_mul(2).min(MAX_RECONNECT_DELAY);
+            }
+            Ok(NextWorkerState::Abort) => {
+                debug!(
+                    channel_name = %bridged_ctx.channel_name,
+                    pipe_name = %bridged_ctx.pipe_name,
+                    "Abort DVC proxy worker thread"
                 );
                 break;
             }
-            NextWorkerState::Reconnect => {
-                info!(
-                    channel_name = %ctx.channel_name,
-                    pipe_name = %ctx.pipe_name,
-                    "Reconnecting to DVC pipe..."
+            Ok(NextWorkerState::Reconnect) => {
+                reconnect_delay = INITIAL_RECONNECT_DELAY;
+                debug!(
+                    channel_name = %bridged_ctx.channel_name,
+                    pipe_name = %bridged_ctx.pipe_name,
+                    "Reconnect to DVC pipe"
                 );
                 continue;
             }

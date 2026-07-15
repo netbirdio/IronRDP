@@ -1,29 +1,27 @@
 #![cfg_attr(doc, doc = include_str!("../README.md"))]
 #![doc(html_logo_url = "https://cdnweb.devolutions.net/images/projects/devolutions/logos/devolutions-icon-shadow.svg")]
 #![allow(clippy::arithmetic_side_effects)] // FIXME: remove
-#![allow(clippy::cast_lossless)] // FIXME: remove
-#![allow(clippy::cast_possible_truncation)] // FIXME: remove
-#![allow(clippy::cast_possible_wrap)] // FIXME: remove
-#![allow(clippy::cast_sign_loss)] // FIXME: remove
 
-use ironrdp_core::{decode_cursor, impl_as_any, ReadCursor};
+use ironrdp_core::{ReadCursor, impl_as_any};
 use ironrdp_pdu::gcc::ChannelName;
-use ironrdp_pdu::{decode_err, pdu_other_err, PduResult};
+use ironrdp_pdu::{PduResult, decode_err, pdu_other_err};
 use ironrdp_svc::{CompressionCondition, SvcClientProcessor, SvcMessage, SvcProcessor};
 use pdu::efs::{
-    Capabilities, ClientDeviceListAnnounce, ClientNameRequest, ClientNameRequestUnicodeFlag, CoreCapability,
-    CoreCapabilityKind, DeviceControlRequest, DeviceIoRequest, DeviceType, Devices, ServerDeviceAnnounceResponse,
-    VersionAndIdPdu, VersionAndIdPduKind,
+    AnyIoCtlCode, Capabilities, ClientDeviceListAnnounce, ClientDeviceListRemove, ClientNameRequest,
+    ClientNameRequestUnicodeFlag, CoreCapability, CoreCapabilityKind, DEFAULT_PRINTER_DRIVER_NAME,
+    DeviceAnnounceHeader, DeviceCloseResponse, DeviceControlRequest, DeviceControlResponse, DeviceIoRequest,
+    DeviceIoResponse, DeviceType, Devices, MajorFunction, NtStatus, PrinterIoRequest, ServerDeviceAnnounceResponse,
+    VERSION_MINOR_RDP51, VersionAndIdPdu, VersionAndIdPduKind,
 };
 use pdu::esc::{ScardCall, ScardIoCtlCode};
-use pdu::RdpdrPdu;
+use pdu::{PacketId, RdpdrPdu, SharedHeader};
 use tracing::{debug, trace, warn};
 
 pub mod backend;
 pub mod pdu;
 
-pub use self::backend::noop::NoopRdpdrBackend;
 pub use self::backend::RdpdrBackend;
+pub use self::backend::noop::NoopRdpdrBackend;
 use crate::pdu::efs::ServerDriveIoRequest;
 
 /// The RDPDR channel as specified in [\[MS-RDPEFS\]].
@@ -46,7 +44,8 @@ pub struct Rdpdr {
     ///
     /// All devices not of the type [`DeviceType::Filesystem`] must be declared here.
     device_list: Devices,
-    backend: Box<dyn RdpdrBackend>,
+    post_logon_devices_announced: bool,
+    backend: Option<Box<dyn RdpdrBackend>>,
 }
 
 impl_as_any!(Rdpdr);
@@ -60,7 +59,8 @@ impl Rdpdr {
             computer_name,
             capabilities: Capabilities::new(),
             device_list: Devices::new(),
-            backend,
+            post_logon_devices_announced: false,
+            backend: Some(backend),
         }
     }
 
@@ -87,6 +87,33 @@ impl Rdpdr {
         self
     }
 
+    /// Adds printer redirection capability and announces a single
+    /// virtual printer under `device_id` with the user-visible name
+    /// `print_name`.
+    ///
+    /// Uses [`DEFAULT_PRINTER_DRIVER_NAME`] as the PostScript driver and
+    /// marks the device as the session's default printer — see
+    /// [`pdu::efs::Devices::add_printer`] for the rationale. IRPs
+    /// targeting this device are dispatched to
+    /// [`RdpdrBackend::handle_printer_io_request`].
+    #[must_use]
+    pub fn with_printer(self, device_id: u32, print_name: String) -> Self {
+        self.with_printer_driver(device_id, print_name, DEFAULT_PRINTER_DRIVER_NAME.to_owned())
+    }
+
+    /// Adds printer redirection capability with an explicit server-side
+    /// printer driver name.
+    ///
+    /// Use this when the target host needs a driver other than
+    /// [`DEFAULT_PRINTER_DRIVER_NAME`] for the redirected printer queue.
+    #[must_use]
+    pub fn with_printer_driver(mut self, device_id: u32, print_name: String, driver_name: String) -> Self {
+        self.capabilities.add_printer();
+        self.device_list
+            .add_printer_with_driver(device_id, print_name, driver_name);
+        self
+    }
+
     /// Users should call this method to announce a new drive to the server. It's the caller's responsibility
     /// to take the returned [`ClientDeviceListAnnounce`] and send it to the server.
     pub fn add_drive(&mut self, device_id: u32, name: String) -> ClientDeviceListAnnounce {
@@ -94,12 +121,18 @@ impl Rdpdr {
         ClientDeviceListAnnounce::new_drive(device_id, name)
     }
 
+    pub fn remove_device(&mut self, device_id: u32) -> Option<ClientDeviceListRemove> {
+        Some(ClientDeviceListRemove::remove_device(
+            self.device_list.remove_device(device_id)?,
+        ))
+    }
+
     pub fn downcast_backend<T: RdpdrBackend>(&self) -> Option<&T> {
-        self.backend.as_any().downcast_ref::<T>()
+        self.backend.as_ref()?.as_any().downcast_ref::<T>()
     }
 
     pub fn downcast_backend_mut<T: RdpdrBackend>(&mut self) -> Option<&mut T> {
-        self.backend.as_any_mut().downcast_mut::<T>()
+        self.backend.as_mut()?.as_any_mut().downcast_mut::<T>()
     }
 
     fn handle_server_announce(&mut self, req: VersionAndIdPdu) -> PduResult<Vec<SvcMessage>> {
@@ -119,16 +152,60 @@ impl Rdpdr {
         ])
     }
 
-    fn handle_server_capability(&mut self, _req: CoreCapability) -> PduResult<Vec<SvcMessage>> {
-        let res = RdpdrPdu::CoreCapability(CoreCapability::new_response(self.capabilities.clone_inner()));
-        trace!("sending {:?}", res);
-        Ok(vec![SvcMessage::from(res)])
+    fn handle_server_capability(&mut self, req: CoreCapability) -> PduResult<Vec<SvcMessage>> {
+        let client_capability_response =
+            RdpdrPdu::CoreCapability(CoreCapability::new_response(self.capabilities.clone_supported_by(&req)));
+        trace!("sending {:?}", client_capability_response);
+        Ok(vec![SvcMessage::from(client_capability_response)])
     }
 
-    fn handle_client_id_confirm(&mut self) -> PduResult<Vec<SvcMessage>> {
-        let res = RdpdrPdu::ClientDeviceListAnnounce(ClientDeviceListAnnounce {
-            device_list: self.device_list.clone_inner(),
-        });
+    fn handle_client_id_confirm(&mut self, req: VersionAndIdPdu) -> PduResult<Vec<SvcMessage>> {
+        let announce_all_devices = req.version_minor == VERSION_MINOR_RDP51;
+        if announce_all_devices {
+            self.post_logon_devices_announced = true;
+        }
+
+        let device_list = self
+            .device_list
+            .clone_inner()
+            .into_iter()
+            .filter(|device| announce_all_devices || Self::is_pre_logon_device(device))
+            .collect::<Vec<_>>();
+
+        if device_list.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        Self::announce_devices(device_list)
+    }
+
+    fn announce_post_logon_devices(&mut self) -> PduResult<Vec<SvcMessage>> {
+        if self.post_logon_devices_announced {
+            return Ok(Vec::new());
+        }
+
+        self.post_logon_devices_announced = true;
+
+        let device_list = self
+            .device_list
+            .clone_inner()
+            .into_iter()
+            .filter(|device| !Self::is_pre_logon_device(device))
+            .collect::<Vec<_>>();
+
+        if device_list.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        Self::announce_devices(device_list)
+    }
+
+    fn is_pre_logon_device(device: &DeviceAnnounceHeader) -> bool {
+        matches!(device.device_type(), DeviceType::Smartcard)
+    }
+
+    fn announce_devices(device_list: Vec<DeviceAnnounceHeader>) -> PduResult<Vec<SvcMessage>> {
+        let res = RdpdrPdu::ClientDeviceListAnnounce(ClientDeviceListAnnounce { device_list });
         trace!("sending {:?}", res);
         Ok(vec![SvcMessage::from(res)])
     }
@@ -137,8 +214,21 @@ impl Rdpdr {
         &mut self,
         pdu: ServerDeviceAnnounceResponse,
     ) -> PduResult<Vec<SvcMessage>> {
-        self.backend.handle_server_device_announce_response(pdu)?;
+        self.backend
+            .as_mut()
+            .ok_or_else(|| pdu_other_err!("missing rdpdr backend"))?
+            .handle_server_device_announce_response(pdu)?;
         Ok(Vec::new())
+    }
+
+    fn handle_user_logged_on(&mut self) -> PduResult<Vec<SvcMessage>> {
+        let mut backend = self.backend.take().expect("missing rdpdr backend");
+        let res = backend.handle_user_logged_on(self);
+        self.backend = Some(backend);
+        let mut messages = res?;
+        messages.extend(self.announce_post_logon_devices()?);
+        trace!("sending {:?}", messages);
+        Ok(messages)
     }
 
     fn handle_device_io_request(
@@ -146,11 +236,14 @@ impl Rdpdr {
         dev_io_req: DeviceIoRequest,
         src: &mut ReadCursor<'_>,
     ) -> PduResult<Vec<SvcMessage>> {
-        match self
-            .device_list
-            .for_device_type(dev_io_req.device_id)
-            .map_err(|e| decode_err!(e))?
-        {
+        let Ok(device_type) = self.device_list.for_device_type(dev_io_req.device_id) else {
+            // > If a request is received that contains a DeviceId field that was not announced by the client or has
+            // > been removed, the request SHOULD be ignored by the implementation.
+            // source: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpefs/9925f2e4-8d5a-4777-a41a-7ba6ef6e8bff
+            return Ok(vec![]);
+        };
+
+        match device_type {
             DeviceType::Smartcard => {
                 let req =
                     DeviceControlRequest::<ScardIoCtlCode>::decode(dev_io_req, src).map_err(|e| decode_err!(e))?;
@@ -159,7 +252,10 @@ impl Rdpdr {
                 debug!(?req);
                 debug!(?req.io_control_code, ?call);
 
-                self.backend.handle_scard_call(req, call)?;
+                self.backend
+                    .as_mut()
+                    .ok_or_else(|| pdu_other_err!("missing rdpdr backend"))?
+                    .handle_scard_call(req, call)?;
 
                 Ok(Vec::new())
             }
@@ -168,14 +264,54 @@ impl Rdpdr {
 
                 debug!(?req);
 
-                Ok(self.backend.handle_drive_io_request(req)?)
+                Ok(self
+                    .backend
+                    .as_mut()
+                    .ok_or_else(|| pdu_other_err!("missing rdpdr backend"))?
+                    .handle_drive_io_request(req)?)
             }
+            DeviceType::Print => match dev_io_req.major_function {
+                MajorFunction::DeviceControl => {
+                    let req =
+                        DeviceControlRequest::<AnyIoCtlCode>::decode(dev_io_req, src).map_err(|e| decode_err!(e))?;
+                    debug!(?req, "Completing printer device-control IRP");
+
+                    Ok(vec![SvcMessage::from(RdpdrPdu::DeviceControlResponse(
+                        DeviceControlResponse::new(req, NtStatus::SUCCESS, None),
+                    ))])
+                }
+                MajorFunction::Create | MajorFunction::Write | MajorFunction::Close => {
+                    let req = PrinterIoRequest::decode(dev_io_req, src).map_err(|e| decode_err!(e))?;
+                    debug!(?req, "Dispatching printer IRP to backend");
+                    self.backend
+                        .as_mut()
+                        .ok_or_else(|| pdu_other_err!("missing rdpdr backend"))?
+                        .handle_printer_io_request(req)
+                }
+                _ => {
+                    debug!(
+                        major = ?dev_io_req.major_function,
+                        minor = ?dev_io_req.minor_function,
+                        file_id = dev_io_req.file_id,
+                        completion_id = dev_io_req.completion_id,
+                        "Completing unsupported printer IRP"
+                    );
+
+                    Ok(vec![Self::unsupported_printer_io_response(dev_io_req)])
+                }
+            },
             _ => {
                 // This should never happen, as we only announce devices that we support.
                 warn!(?dev_io_req, "received packet for unsupported device type");
                 Ok(Vec::new())
             }
         }
+    }
+
+    fn unsupported_printer_io_response(device_io_request: DeviceIoRequest) -> SvcMessage {
+        SvcMessage::from(RdpdrPdu::DeviceCloseResponse(DeviceCloseResponse {
+            device_io_response: DeviceIoResponse::new(device_io_request, NtStatus::NOT_SUPPORTED),
+        }))
     }
 }
 
@@ -190,7 +326,16 @@ impl SvcProcessor for Rdpdr {
 
     fn process(&mut self, payload: &[u8]) -> PduResult<Vec<SvcMessage>> {
         let mut src = ReadCursor::new(payload);
-        let pdu = decode_cursor::<RdpdrPdu>(&mut src).map_err(|e| decode_err!(e))?;
+        let header = SharedHeader::decode(&mut src).map_err(|e| decode_err!(e))?;
+        if matches!(header.packet_id, PacketId::PrnCacheData | PacketId::PrnUsingXps) {
+            warn!(
+                packet_id = ?header.packet_id,
+                "Ignoring unhandled RDPDR printer-cache PDU"
+            );
+            return Ok(vec![]);
+        }
+
+        let pdu = RdpdrPdu::decode_body(header, &mut src).map_err(|e| decode_err!(e))?;
         debug!("Received {:?}", pdu);
 
         match pdu {
@@ -201,15 +346,16 @@ impl SvcProcessor for Rdpdr {
                 self.handle_server_capability(pdu)
             }
             RdpdrPdu::VersionAndIdPdu(pdu) if pdu.kind == VersionAndIdPduKind::ServerClientIdConfirm => {
-                self.handle_client_id_confirm()
+                self.handle_client_id_confirm(pdu)
             }
             RdpdrPdu::ServerDeviceAnnounceResponse(pdu) => self.handle_server_device_announce_response(pdu),
             RdpdrPdu::DeviceIoRequest(pdu) => self.handle_device_io_request(pdu, &mut src),
-            RdpdrPdu::UserLoggedon => Ok(vec![]),
+            RdpdrPdu::UserLoggedon => self.handle_user_logged_on(),
             // TODO: This can eventually become a `_ => {}` block, but being explicit for now
             // to make sure we don't miss handling new RdpdrPdu variants here during active development.
             RdpdrPdu::ClientNameRequest(_)
             | RdpdrPdu::ClientDeviceListAnnounce(_)
+            | RdpdrPdu::ClientDeviceListRemove(_)
             | RdpdrPdu::VersionAndIdPdu(_)
             | RdpdrPdu::CoreCapability(_)
             | RdpdrPdu::DeviceControlResponse(_)

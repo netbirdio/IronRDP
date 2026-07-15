@@ -2,11 +2,11 @@ pub mod image;
 
 #[diplomat::bridge]
 pub mod ffi {
-
     use super::image::ffi::DecodedImage;
     use crate::clipboard::message::ffi::{ClipboardFormatId, ClipboardFormatIterator, FormatDataResponse};
     use crate::connector::activation::ffi::ConnectionActivationSequence;
     use crate::connector::result::ffi::ConnectionResult;
+    use crate::dvc::dvc_pipe_proxy_message_queue::ffi::DvcPipeProxyMessage;
     use crate::error::ffi::IronRdpError;
     use crate::error::{IncorrectEnumTypeError, ValueConsumedError};
     use crate::graphics::ffi::DecodedPointer;
@@ -14,7 +14,10 @@ pub mod ffi {
     use crate::utils::ffi::{BytesSlice, Position, VecU8};
 
     #[diplomat::opaque]
-    pub struct ActiveStage(pub ironrdp::session::ActiveStage);
+    pub struct ActiveStage(
+        pub ironrdp::session::ActiveStage,
+        pub ironrdp::connector::connection_activation::ConnectionActivationFactory,
+    );
 
     #[diplomat::opaque]
     pub struct ActiveStageOutput(pub ironrdp::session::ActiveStageOutput);
@@ -38,12 +41,36 @@ pub mod ffi {
 
     impl ActiveStage {
         pub fn new(connection_result: &mut ConnectionResult) -> Result<Box<Self>, Box<IronRdpError>> {
-            Ok(Box::new(ActiveStage(ironrdp::session::ActiveStage::new(
-                connection_result
-                    .0
-                    .take()
-                    .ok_or_else(|| ValueConsumedError::for_item("connection_result"))?,
-            ))))
+            let connection_result = connection_result
+                .0
+                .take()
+                .ok_or_else(|| ValueConsumedError::for_item("connection_result"))?;
+
+            // Retain the factory to drive the Deactivation-Reactivation Sequence.
+            let activation_factory = connection_result.activation_factory;
+
+            let stage = ironrdp::session::ActiveStageBuilder {
+                static_channels: connection_result.static_channels,
+                user_channel_id: connection_result.user_channel_id,
+                io_channel_id: connection_result.io_channel_id,
+                message_channel_id: connection_result.message_channel_id,
+                share_id: connection_result.share_id,
+                compression_type: connection_result.compression_type,
+                enable_server_pointer: connection_result.enable_server_pointer,
+                pointer_software_rendering: connection_result.pointer_software_rendering,
+            }
+            .build();
+
+            Ok(Box::new(ActiveStage(stage, activation_factory)))
+        }
+
+        /// Produces a fresh connection activation sequence to drive the Deactivation-Reactivation
+        /// Sequence.
+        ///
+        /// Call this upon receiving a [`ActiveStageOutputType::DeactivateAll`] output, drive the
+        /// returned sequence until it is finalized, then discard it.
+        pub fn create_connection_activation(&self) -> Box<ConnectionActivationSequence> {
+            Box::new(ConnectionActivationSequence(Box::new(self.1.create())))
         }
 
         pub fn process(
@@ -74,7 +101,7 @@ pub mod ffi {
             let formats = formats.0.clone();
             let clipboard = self
                 .0
-                .get_svc_processor::<ironrdp::cliprdr::CliprdrClient>()
+                .get_svc_processor_mut::<ironrdp::cliprdr::CliprdrClient>()
                 .ok_or("clipboard svc processor not found in active stage")?;
 
             let result = clipboard.initiate_copy(&formats)?;
@@ -91,7 +118,7 @@ pub mod ffi {
             let format_id = format_id.0;
             let clipboard = self
                 .0
-                .get_svc_processor::<ironrdp::cliprdr::CliprdrClient>()
+                .get_svc_processor_mut::<ironrdp::cliprdr::CliprdrClient>()
                 .ok_or("clipboard svc processor not found in active stage")?;
 
             let result = clipboard.initiate_paste(format_id)?;
@@ -118,6 +145,20 @@ pub mod ffi {
 
             let frame = self.0.process_svc_processor_messages(result)?;
 
+            Ok(Box::new(VecU8(frame)))
+        }
+
+        pub fn send_dvc_pipe_proxy_message(
+            &mut self,
+            message: &mut DvcPipeProxyMessage,
+        ) -> Result<Box<VecU8>, Box<IronRdpError>> {
+            let messages = core::mem::take(&mut message.0.1);
+
+            if messages.is_empty() {
+                return Err("no dvc messages to send (message sent twice?)".into());
+            }
+
+            let frame = self.0.encode_dvc_messages(messages)?;
             Ok(Box::new(VecU8(frame)))
         }
 
@@ -149,6 +190,7 @@ pub mod ffi {
             &mut self,
             io_channel_id: u16,
             user_channel_id: u16,
+            share_id: u32,
             enable_server_pointer: bool,
             pointer_software_rendering: bool,
         ) {
@@ -156,11 +198,14 @@ pub mod ffi {
                 ironrdp::session::fast_path::ProcessorBuilder {
                     io_channel_id,
                     user_channel_id,
+                    share_id,
                     enable_server_pointer,
                     pointer_software_rendering,
+                    bulk_decompressor: None,
                 }
                 .build(),
             );
+            self.0.set_share_id(share_id);
         }
 
         pub fn set_enable_server_pointer(&mut self, enable_server_pointer: bool) {
@@ -177,6 +222,11 @@ pub mod ffi {
         PointerBitmap,
         Terminate,
         DeactivateAll,
+        MultitransportRequest,
+        /// Auto-detect network characteristics from server.
+        /// Use `get_autodetect_network_characteristics()` to retrieve
+        /// RTT and bandwidth values for connection quality monitoring.
+        AutoDetect,
     }
 
     impl ActiveStageOutput {
@@ -189,7 +239,11 @@ pub mod ffi {
                 ironrdp::session::ActiveStageOutput::PointerPosition { .. } => ActiveStageOutputType::PointerPosition,
                 ironrdp::session::ActiveStageOutput::PointerBitmap { .. } => ActiveStageOutputType::PointerBitmap,
                 ironrdp::session::ActiveStageOutput::Terminate { .. } => ActiveStageOutputType::Terminate,
-                ironrdp::session::ActiveStageOutput::DeactivateAll { .. } => ActiveStageOutputType::DeactivateAll,
+                ironrdp::session::ActiveStageOutput::DeactivateAll => ActiveStageOutputType::DeactivateAll,
+                ironrdp::session::ActiveStageOutput::MultitransportRequest { .. } => {
+                    ActiveStageOutputType::MultitransportRequest
+                }
+                ironrdp::session::ActiveStageOutput::AutoDetect { .. } => ActiveStageOutputType::AutoDetect,
             }
         }
 
@@ -244,17 +298,70 @@ pub mod ffi {
             .map(Box::new)
         }
 
-        pub fn get_deactivate_all(&self) -> Result<Box<ConnectionActivationSequence>, Box<IronRdpError>> {
+        /// Returns the multitransport request ID and requested protocol.
+        ///
+        /// The security cookie is intentionally not exposed — it is sensitive
+        /// and only needed internally for transport binding.
+        #[expect(
+            clippy::as_conversions,
+            reason = "RequestedProtocol is #[repr(u16)], cast is lossless"
+        )]
+        pub fn get_multitransport_request(&self) -> Result<MultitransportRequest, Box<IronRdpError>> {
             match &self.0 {
-                ironrdp::session::ActiveStageOutput::DeactivateAll(cas) => {
-                    Ok(ConnectionActivationSequence(cas.clone()))
-                }
-                _ => Err(IncorrectEnumTypeError::on_variant("DeactivateAll")
+                ironrdp::session::ActiveStageOutput::MultitransportRequest(pdu) => Ok(MultitransportRequest {
+                    request_id: pdu.request_id,
+                    requested_protocol: pdu.requested_protocol as u16,
+                }),
+                _ => Err(IncorrectEnumTypeError::on_variant("MultitransportRequest")
                     .of_enum("ActiveStageOutput")
                     .into()),
             }
-            .map(Box::new)
         }
+
+        /// Connection quality signals from the server's auto-detect mechanism.
+        /// Returns RTT and bandwidth measurements for health monitoring.
+        /// These values will feed into FramePacingFeedback when the
+        /// library-level health observer traits from #1158 land.
+        pub fn get_autodetect_network_characteristics(&self) -> Result<NetworkCharacteristics, Box<IronRdpError>> {
+            match &self.0 {
+                ironrdp::session::ActiveStageOutput::AutoDetect(
+                    ironrdp::pdu::rdp::autodetect::AutoDetectRequest::NetworkCharacteristicsResult {
+                        base_rtt_ms,
+                        bandwidth_kbps,
+                        average_rtt_ms,
+                        ..
+                    },
+                ) => Ok(NetworkCharacteristics {
+                    base_rtt_ms: base_rtt_ms.unwrap_or(0),
+                    has_base_rtt: base_rtt_ms.is_some(),
+                    average_rtt_ms: *average_rtt_ms,
+                    bandwidth_kbps: bandwidth_kbps.unwrap_or(0),
+                    has_bandwidth: bandwidth_kbps.is_some(),
+                }),
+                _ => Err(IncorrectEnumTypeError::on_variant("AutoDetect")
+                    .of_enum("ActiveStageOutput")
+                    .into()),
+            }
+        }
+    }
+
+    /// Connection quality measurements from server auto-detect (MS-RDPBCGR 2.2.14).
+    pub struct NetworkCharacteristics {
+        /// Lowest detected round-trip time in milliseconds.
+        /// Only valid when `has_base_rtt` is true.
+        pub base_rtt_ms: u32,
+        pub has_base_rtt: bool,
+        /// Current average round-trip time in milliseconds.
+        pub average_rtt_ms: u32,
+        /// Estimated bandwidth in kilobits per second.
+        /// Only valid when `has_bandwidth` is true.
+        pub bandwidth_kbps: u32,
+        pub has_bandwidth: bool,
+    }
+
+    pub struct MultitransportRequest {
+        pub request_id: u32,
+        pub requested_protocol: u16,
     }
 
     #[diplomat::opaque]

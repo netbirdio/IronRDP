@@ -1,10 +1,10 @@
 use bitflags::bitflags;
 use ironrdp_core::{
-    cast_length, ensure_fixed_part_size, invalid_field_err, Decode, DecodeResult, Encode, EncodeResult, ReadCursor,
-    WriteCursor,
+    Decode, DecodeResult, Encode, EncodeResult, ReadCursor, WriteCursor, cast_length, ensure_fixed_part_size,
+    invalid_field_err,
 };
-use num_derive::{FromPrimitive, ToPrimitive};
-use num_traits::{FromPrimitive as _, ToPrimitive as _};
+use num_derive::FromPrimitive;
+use num_traits::FromPrimitive as _;
 
 use crate::gcc;
 
@@ -15,6 +15,7 @@ const SYNCHRONIZE_MESSAGE_TYPE: u16 = 1;
 const MAX_MONITOR_COUNT: u32 = 64;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
 pub struct SynchronizePdu {
     pub target_user_id: u16,
 }
@@ -60,6 +61,7 @@ impl<'de> Decode<'de> for SynchronizePdu {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
 pub struct ControlPdu {
     pub action: ControlAction,
     pub grant_id: u16,
@@ -76,7 +78,7 @@ impl Encode for ControlPdu {
     fn encode(&self, dst: &mut WriteCursor<'_>) -> EncodeResult<()> {
         ensure_fixed_part_size!(in: dst);
 
-        dst.write_u16(self.action.to_u16().unwrap());
+        dst.write_u16(self.action.as_u16());
         dst.write_u16(self.grant_id);
         dst.write_u32(self.control_id);
 
@@ -113,6 +115,7 @@ impl<'de> Decode<'de> for ControlPdu {
 ///
 /// [2.2.1.22.1]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpbcgr/b4e557f3-7540-46fc-815d-0c12299cf1ee
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
 pub struct FontPdu {
     pub number: u16,
     pub total_number: u16,
@@ -179,6 +182,7 @@ impl<'de> Decode<'de> for FontPdu {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
 pub struct MonitorLayoutPdu {
     pub monitors: Vec<gcc::Monitor>,
 }
@@ -220,7 +224,10 @@ impl<'de> Decode<'de> for MonitorLayoutPdu {
             return Err(invalid_field_err!("nMonitors", "invalid monitor count"));
         }
 
-        let mut monitors = Vec::with_capacity(monitor_count as usize);
+        let mut monitors = Vec::with_capacity(
+            usize::try_from(monitor_count)
+                .expect("monitor_count is guaranteed to fit into usize due to the prior check"),
+        );
         for _ in 0..monitor_count {
             monitors.push(gcc::Monitor::decode(src)?);
         }
@@ -230,7 +237,8 @@ impl<'de> Decode<'de> for MonitorLayoutPdu {
 }
 
 #[repr(u16)]
-#[derive(Debug, Clone, PartialEq, Eq, FromPrimitive, ToPrimitive)]
+#[derive(Debug, Copy, Clone, PartialEq, Eq, FromPrimitive)]
+#[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
 pub enum ControlAction {
     RequestControl = 1,
     GrantedControl = 2,
@@ -238,8 +246,19 @@ pub enum ControlAction {
     Cooperate = 4,
 }
 
+impl ControlAction {
+    #[expect(
+        clippy::as_conversions,
+        reason = "guarantees discriminant layout, and as is the only way to cast enum -> primitive"
+    )]
+    fn as_u16(self) -> u16 {
+        self as u16
+    }
+}
+
 bitflags! {
     #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+    #[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
     pub struct SequenceFlags: u16 {
         const FIRST = 1;
         const LAST = 2;

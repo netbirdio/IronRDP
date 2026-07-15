@@ -1,10 +1,6 @@
 #![cfg_attr(doc, doc = include_str!("../README.md"))]
 #![doc(html_logo_url = "https://cdnweb.devolutions.net/images/projects/devolutions/logos/devolutions-icon-shadow.svg")]
 #![allow(clippy::arithmetic_side_effects)] // FIXME: remove
-#![allow(clippy::cast_lossless)] // FIXME: remove
-#![allow(clippy::cast_possible_truncation)] // FIXME: remove
-#![allow(clippy::cast_possible_wrap)] // FIXME: remove
-#![allow(clippy::cast_sign_loss)] // FIXME: remove
 
 use core::fmt;
 
@@ -33,8 +29,7 @@ pub(crate) mod ber;
 pub(crate) mod crypto;
 pub(crate) mod per;
 
-pub use crate::basic_output::{bitmap, fast_path, pointer, surface_commands};
-pub use crate::rdp::vc::dvc;
+pub use crate::basic_output::{bitmap, fast_path, pointer, slow_path, surface_commands};
 
 pub type PduResult<T> = Result<T, PduError>;
 
@@ -55,10 +50,12 @@ pub trait PduErrorExt {
 }
 
 impl PduErrorExt for PduError {
+    #[track_caller]
     fn decode<E: Source>(context: &'static str, source: E) -> Self {
         Self::new(context, PduErrorKind::Decode).with_source(source)
     }
 
+    #[track_caller]
     fn encode<E: Source>(context: &'static str, source: E) -> Self {
         Self::new(context, PduErrorKind::Encode).with_source(source)
     }
@@ -104,6 +101,10 @@ impl Action {
         }
     }
 
+    #[expect(
+        clippy::as_conversions,
+        reason = "guarantees discriminant layout, and as is the only way to cast enum -> primitive"
+    )]
     pub fn as_u8(self) -> u8 {
         self as u8
     }
@@ -252,9 +253,7 @@ macro_rules! custom_err {
         )
         .with_source($source)
     }};
-    ( $source:expr $(,)? ) => {{
-        $crate::custom_err!($crate::function!(), $source)
-    }};
+    ( $source:expr $(,)? ) => {{ $crate::custom_err!($crate::function!(), $source) }};
 }
 
 #[doc(hidden)]

@@ -7,8 +7,8 @@ use std::fmt;
 
 use bitflags::bitflags;
 use ironrdp_core::{
-    cast_length, ensure_fixed_part_size, ensure_size, invalid_field_err, other_err, Decode, DecodeError, DecodeResult,
-    Encode, EncodeResult, ReadCursor, WriteCursor,
+    Decode, DecodeError, DecodeResult, Encode, EncodeResult, ReadCursor, WriteCursor, cast_length,
+    ensure_fixed_part_size, ensure_size, invalid_field_err, other_err,
 };
 use ironrdp_pdu::{read_padding, write_padding};
 use ironrdp_svc::SvcEncode;
@@ -51,6 +51,10 @@ impl TryFrom<u16> for Version {
 }
 
 impl From<Version> for u16 {
+    #[expect(
+        clippy::as_conversions,
+        reason = "guarantees discriminant layout, and as is the only way to cast enum -> primitive"
+    )]
     fn from(version: Version) -> Self {
         version as u16
     }
@@ -351,12 +355,12 @@ impl<'de> Decode<'de> for ServerAudioFormatPdu {
         read_padding!(src, 4); /* volume */
         read_padding!(src, 4); /* pitch */
         read_padding!(src, 2); /* DGramPort */
-        let n_formats = src.read_u16();
+        let n_formats = usize::from(src.read_u16());
         read_padding!(src, 1); /* blockNo */
         let version = Version::try_from(src.read_u16())?;
         read_padding!(src, 1);
-        let formats = (0..n_formats)
-            .map(|_| AudioFormat::decode(src))
+        let formats = core::iter::repeat_with(|| AudioFormat::decode(src))
+            .take(n_formats)
             .collect::<DecodeResult<_>>()?;
 
         Ok(Self { version, formats })
@@ -441,18 +445,17 @@ impl<'de> Decode<'de> for ClientAudioFormatPdu {
     fn decode(src: &mut ReadCursor<'de>) -> DecodeResult<Self> {
         ensure_fixed_part_size!(in: src);
 
-        let flags = AudioFormatFlags::from_bits_truncate(src.read_u32());
-        let volume = src.read_u32();
-        let volume_left = (volume & 0xFFFF) as u16;
-        let volume_right = (volume >> 16) as u16;
+        let flags = AudioFormatFlags::from_bits_retain(src.read_u32());
+        let volume_left = src.read_u16();
+        let volume_right = src.read_u16();
         let pitch = src.read_u32();
         let dgram_port = src.read_u16_be();
-        let n_formats = src.read_u16();
+        let n_formats = usize::from(src.read_u16());
         let _block_no = src.read_u8();
         let version = Version::try_from(src.read_u16())?;
         read_padding!(src, 1);
-        let formats = (0..n_formats)
-            .map(|_| AudioFormat::decode(src))
+        let formats = core::iter::repeat_with(|| AudioFormat::decode(src))
+            .take(n_formats)
             .collect::<DecodeResult<_>>()?;
 
         Ok(Self {
@@ -489,6 +492,10 @@ impl TryFrom<u16> for QualityMode {
 }
 
 impl From<QualityMode> for u16 {
+    #[expect(
+        clippy::as_conversions,
+        reason = "guarantees discriminant layout, and as is the only way to cast enum -> primitive"
+    )]
     fn from(mode: QualityMode) -> Self {
         mode as u16
     }
@@ -626,7 +633,7 @@ impl<'de> Decode<'de> for TrainingPdu {
         ensure_fixed_part_size!(in: src);
 
         let timestamp = src.read_u16();
-        let len = src.read_u16() as usize;
+        let len = usize::from(src.read_u16());
         let data = if len != 0 {
             if len < Self::FIXED_PART_SIZE + ServerAudioOutputPdu::FIXED_PART_SIZE {
                 return Err(invalid_field_err!("TrainingPdu::wPackSize", "too small"));
@@ -755,6 +762,16 @@ impl SndWavePdu {
     const NAME: &'static str = "SNDWAVE";
 
     const FIXED_PART_SIZE: usize = 4 /* bPad */;
+
+    fn decode(src: &mut ReadCursor<'_>, data_len: usize) -> DecodeResult<Self> {
+        ensure_fixed_part_size!(in: src);
+
+        read_padding!(src, 4);
+        ensure_size!(in: src, size: data_len);
+        let data = src.read_slice(data_len).into();
+
+        Ok(Self { data })
+    }
 }
 
 impl Encode for SndWavePdu {
@@ -775,18 +792,6 @@ impl Encode for SndWavePdu {
         Self::FIXED_PART_SIZE
             .checked_add(self.data.len())
             .expect("never overflow")
-    }
-}
-
-impl SndWavePdu {
-    fn decode(src: &mut ReadCursor<'_>, data_len: usize) -> DecodeResult<Self> {
-        ensure_fixed_part_size!(in: src);
-
-        read_padding!(src, 4);
-        ensure_size!(in: src, size: data_len);
-        let data = src.read_slice(data_len).into();
-
-        Ok(Self { data })
     }
 }
 
@@ -841,7 +846,7 @@ impl Encode for WavePdu<'_> {
 impl WavePdu<'_> {
     fn decode(src: &mut ReadCursor<'_>, body_size: u16) -> DecodeResult<Self> {
         let info = WaveInfoPdu::decode(src)?;
-        let body_size = body_size as usize;
+        let body_size = usize::from(body_size);
         let data_len = body_size
             .checked_sub(info.size())
             .ok_or_else(|| invalid_field_err!("Length", "WaveInfo body_size is too small"))?;
@@ -925,6 +930,30 @@ impl WaveEncryptPdu {
         + 2 /* wFormatNo */
         + 1 /* cBlockNo */
         + 3 /* bPad */;
+
+    fn decode(src: &mut ReadCursor<'_>, version: Version) -> DecodeResult<Self> {
+        ensure_fixed_part_size!(in: src);
+
+        let timestamp = src.read_u16();
+        let format_no = src.read_u16();
+        let block_no = src.read_u8();
+        read_padding!(src, 3);
+        let signature = if version >= Version::V5 {
+            ensure_size!(in: src, size: 8);
+            Some(src.read_array())
+        } else {
+            None
+        };
+        let data = src.read_remaining().into();
+
+        Ok(Self {
+            timestamp,
+            format_no,
+            block_no,
+            signature,
+            data,
+        })
+    }
 }
 
 impl Encode for WaveEncryptPdu {
@@ -950,35 +979,9 @@ impl Encode for WaveEncryptPdu {
     fn size(&self) -> usize {
         Self::FIXED_PART_SIZE
             .checked_add(self.signature.map_or(0, |_| 8))
-            .unwrap()
+            .expect("never overflow")
             .checked_add(self.data.len())
             .expect("never overflow")
-    }
-}
-
-impl WaveEncryptPdu {
-    fn decode(src: &mut ReadCursor<'_>, version: Version) -> DecodeResult<Self> {
-        ensure_fixed_part_size!(in: src);
-
-        let timestamp = src.read_u16();
-        let format_no = src.read_u16();
-        let block_no = src.read_u8();
-        read_padding!(src, 3);
-        let signature = if version >= Version::V5 {
-            ensure_size!(in: src, size: 8);
-            Some(src.read_array())
-        } else {
-            None
-        };
-        let data = src.read_remaining().into();
-
-        Ok(Self {
-            timestamp,
-            format_no,
-            block_no,
-            signature,
-            data,
-        })
     }
 }
 
@@ -1094,9 +1097,8 @@ impl<'de> Decode<'de> for VolumePdu {
     fn decode(src: &mut ReadCursor<'de>) -> DecodeResult<Self> {
         ensure_fixed_part_size!(in: src);
 
-        let volume = src.read_u32();
-        let volume_left = (volume & 0xFFFF) as u16;
-        let volume_right = (volume >> 16) as u16;
+        let volume_left = src.read_u16();
+        let volume_right = src.read_u16();
 
         Ok(Self {
             volume_left,

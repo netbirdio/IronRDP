@@ -1,6 +1,6 @@
 use ironrdp_core::{
-    cast_length, ensure_fixed_part_size, ensure_size, read_padding, write_padding, Decode, DecodeResult, Encode,
-    EncodeResult, ReadCursor, WriteCursor,
+    Decode, DecodeResult, Encode, EncodeResult, ReadCursor, WriteCursor, cast_length, ensure_fixed_part_size,
+    ensure_size, read_padding, write_padding,
 };
 
 use crate::geometry::InclusiveRectangle;
@@ -15,6 +15,7 @@ use crate::geometry::InclusiveRectangle;
 ///
 /// [2.2.11.2.1]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpbcgr/fe04a39d-dc10-489f-bea7-08dad5538547
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
 pub struct RefreshRectanglePdu {
     pub areas_to_refresh: Vec<InclusiveRectangle>,
 }
@@ -54,10 +55,10 @@ impl<'de> Decode<'de> for RefreshRectanglePdu {
     fn decode(src: &mut ReadCursor<'de>) -> DecodeResult<Self> {
         ensure_fixed_part_size!(in: src);
 
-        let number_of_areas = src.read_u8();
+        let number_of_areas = usize::from(src.read_u8());
         read_padding!(src, 3);
-        let areas_to_refresh = (0..number_of_areas)
-            .map(|_| InclusiveRectangle::decode(src))
+        let areas_to_refresh = core::iter::repeat_with(|| InclusiveRectangle::decode(src))
+            .take(number_of_areas)
             .collect::<Result<Vec<_>, _>>()?;
 
         Ok(Self { areas_to_refresh })

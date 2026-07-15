@@ -12,9 +12,9 @@ mod session;
 pub use clipboard::{ClipboardData, ClipboardItem};
 pub use cursor::CursorStyle;
 pub use desktop_size::DesktopSize;
-pub use error::{IronError, IronErrorKind};
+pub use error::{IronError, IronErrorKind, RDCleanPathDetails};
 pub use extension::Extension;
-pub use input::{DeviceEvent, InputTransaction};
+pub use input::{DeviceEvent, InputTransaction, RotationUnit};
 pub use session::{Session, SessionBuilder, SessionTerminationInfo};
 
 pub trait RemoteDesktopApi {
@@ -159,8 +159,8 @@ macro_rules! make_bridge {
             }
 
             #[wasm_bindgen(js_name = onClipboardPaste)]
-            pub async fn on_clipboard_paste(&self, content: ClipboardData) -> Result<(), IronError> {
-                $crate::Session::on_clipboard_paste(&self.0, content.0)
+            pub async fn on_clipboard_paste(&self, content: &ClipboardData) -> Result<(), IronError> {
+                $crate::Session::on_clipboard_paste(&self.0, &content.0)
                     .await
                     .map_err(IronError)
             }
@@ -267,16 +267,6 @@ macro_rules! make_bridge {
                 ))
             }
 
-            #[wasm_bindgen(js_name = remoteReceivedFormatListCallback)]
-            pub fn remote_received_format_list_callback(
-                &self,
-                callback: $crate::internal::web_sys::js_sys::Function,
-            ) -> Self {
-                Self($crate::SessionBuilder::remote_received_format_list_callback(
-                    &self.0, callback,
-                ))
-            }
-
             #[wasm_bindgen(js_name = forceClipboardUpdateCallback)]
             pub fn force_clipboard_update_callback(
                 &self,
@@ -291,6 +281,9 @@ macro_rules! make_bridge {
             pub fn canvas_resized_callback(&self, callback: $crate::internal::web_sys::js_sys::Function) -> Self {
                 Self($crate::SessionBuilder::canvas_resized_callback(&self.0, callback))
             }
+
+            // File transfer callbacks are protocol-specific and routed through
+            // extension() — see the RDP backend for available extension factories.
 
             pub fn extension(&self, ext: $crate::Extension) -> Self {
                 Self($crate::SessionBuilder::extension(&self.0, ext))
@@ -339,11 +332,12 @@ macro_rules! make_bridge {
             }
 
             #[wasm_bindgen(js_name = wheelRotations)]
-            pub fn wheel_rotations(vertical: bool, rotation_units: i16) -> Self {
+            pub fn wheel_rotations(vertical: bool, rotation_amount: i16, rotation_unit: $crate::RotationUnit) -> Self {
                 Self(
                     <<$api as $crate::RemoteDesktopApi>::DeviceEvent as $crate::DeviceEvent>::wheel_rotations(
                         vertical,
-                        rotation_units,
+                        rotation_amount,
+                        rotation_unit,
                     ),
                 )
             }
@@ -439,6 +433,11 @@ macro_rules! make_bridge {
 
             pub fn kind(&self) -> $crate::IronErrorKind {
                 $crate::IronError::kind(&self.0)
+            }
+
+            #[wasm_bindgen(js_name = rdcleanpathDetails)]
+            pub fn rdcleanpath_details(&self) -> Option<$crate::RDCleanPathDetails> {
+                $crate::IronError::rdcleanpath_details(&self.0)
             }
         }
     };

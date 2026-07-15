@@ -20,6 +20,14 @@
 [files]
 extend-exclude = ["*.bin", "*.bmp", "package-lock.json"]
 
+[default.extend-words]
+# "look-alikes" is a legitimate hyphenated word
+alikes = "alikes"
+# Windows PostScript printer driver name.
+Imagesetter = "Imagesetter"
+# Windows Plug and Play field names use this abbreviation.
+Pn = "Pn"
+
 [default]
 extend-ignore-re = [
    # Ignore false-positives for auth tokens in the following file:
@@ -38,6 +46,14 @@ extend-ignore-re = [
 
    "cll",
    "CLL",
+
+   # False-positive fix for compression length variable in ironrdp-bulk benchmarks:
+   "\\bclen\\b",
+
+   # False-positive fix for literal test data "BA" in ironrdp-bulk tests:
+   "\\bBA\\b",
+   "\\bba\\b",
+   "hash_ba",
 
    # Commit hashes in CHANGELOG.md files.
    "\\b[0-9a-f]{7,40}\\b",

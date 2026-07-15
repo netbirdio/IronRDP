@@ -2,18 +2,20 @@ use core::fmt::Debug;
 use core::ops::Add;
 
 use byteorder::{LittleEndian, ReadBytesExt as _};
-use ironrdp_core::{ensure_size, invalid_field_err, other_err, ReadCursor, WriteCursor};
-use num_derive::{FromPrimitive, ToPrimitive};
+use ironrdp_core::{ReadCursor, WriteCursor, ensure_size, invalid_field_err, other_err};
+use num_derive::FromPrimitive;
 
 use crate::{DecodeResult, EncodeResult};
 
 pub fn split_u64(value: u64) -> (u32, u32) {
-    let bytes = value.to_le_bytes();
-    let (low, high) = bytes.split_at(size_of::<u32>());
-    (
-        u32::from_le_bytes(low.try_into().unwrap()),
-        u32::from_le_bytes(high.try_into().unwrap()),
-    )
+    #[expect(clippy::missing_panics_doc, reason = "unreachable panic (checked integer downcast)")]
+    let low =
+        u32::try_from(value & 0xFFFF_FFFF).expect("masking with 0xFFFF_FFFF ensures that the value fits into u32");
+
+    #[expect(clippy::missing_panics_doc, reason = "unreachable panic (checked integer downcast)")]
+    let high = u32::try_from(value >> 32).expect("(u64 >> 32) fits into u32");
+
+    (low, high)
 }
 
 pub fn combine_u64(lo: u32, hi: u32) -> u64 {
@@ -32,6 +34,8 @@ pub fn to_utf16_bytes(value: &str) -> Vec<u8> {
 
 pub fn from_utf16_bytes(mut value: &[u8]) -> String {
     let mut value_u16 = vec![0x00; value.len() / 2];
+
+    #[expect(clippy::missing_panics_doc, reason = "unreachable panic (prior constrain)")]
     value
         .read_u16_into::<LittleEndian>(value_u16.as_mut())
         .expect("read_u16_into cannot fail at this point");
@@ -39,10 +43,21 @@ pub fn from_utf16_bytes(mut value: &[u8]) -> String {
     String::from_utf16_lossy(value_u16.as_ref())
 }
 
-#[derive(Debug, Copy, Clone, PartialEq, Eq, FromPrimitive, ToPrimitive)]
+#[repr(u16)]
+#[derive(Debug, Copy, Clone, PartialEq, Eq, FromPrimitive)]
 pub enum CharacterSet {
     Ansi = 1,
     Unicode = 2,
+}
+
+impl CharacterSet {
+    #[expect(
+        clippy::as_conversions,
+        reason = "guarantees discriminant layout, and as is the only way to cast enum -> primitive"
+    )]
+    pub fn as_u16(self) -> u16 {
+        self as u16
+    }
 }
 
 // Read a string from the cursor, using the specified character set.
@@ -96,6 +111,7 @@ pub fn read_string_from_cursor(
             let str_buffer = &mut slice;
             let mut u16_buffer = vec![0u16; str_buffer.len() / 2];
 
+            #[expect(clippy::missing_panics_doc, reason = "unreachable panic (prior constrain)")]
             str_buffer
                 .read_u16_into::<LittleEndian>(u16_buffer.as_mut())
                 .expect("BUG: str_buffer is always even for UTF16");
@@ -285,7 +301,12 @@ where
     )
 }
 
-// Utility function that panics on overflow
+/// Utility function that panics on overflow
+///
+/// # Panics
+///
+/// Panics if sum of values overflows.
+// FIXME: Is it really something we want to expose from ironrdp-pdu?
 pub fn strict_sum<T>(values: &[T]) -> T
 where
     T: CheckedAdd + Copy + Debug,

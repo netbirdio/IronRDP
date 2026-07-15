@@ -13,6 +13,10 @@ const FASTPATH_HEADER_SIZE: usize = 6;
     reason = "Unfortunately, expect attribute doesn't work when above or after visibility::make attribute"
 )]
 #[allow(unreachable_pub)]
+#[expect(
+    clippy::partial_pub_fields,
+    reason = "public field is not a part of the public API and is used by benchmarks"
+)]
 #[cfg_attr(feature = "__bench", visibility::make(pub))]
 pub(crate) struct UpdateFragmenter {
     code: UpdateCode,
@@ -105,7 +109,7 @@ impl UpdateFragmenter {
 
 #[cfg(test)]
 mod tests {
-    use ironrdp_core::{decode_cursor, ReadCursor};
+    use ironrdp_core::{ReadCursor, decode_cursor};
 
     use super::*;
 

@@ -1,9 +1,10 @@
 [package]
 name = "ironrdp-svc"
-version = "0.4.1"
+version = "0.8.0"
 readme = "README.md"
 description = "IronRDP traits to implement RDP static virtual channels"
 edition.workspace = true
+rust-version = "1.89"
 license.workspace = true
 homepage.workspace = true
 repository.workspace = true
@@ -20,9 +21,9 @@ default = []
 std = []
 
 [dependencies]
-ironrdp-core = { path = "../ironrdp-core", version = "0.1" } # public
-ironrdp-pdu = { path = "../ironrdp-pdu", version = "0.5", features = ["alloc", "std"] } # public
-bitflags = "2.9"
+ironrdp-core = { path = "../ironrdp-core", version = "0.2" } # public
+ironrdp-pdu = { path = "../ironrdp-pdu", version = "0.9", features = ["alloc", "std"] } # public
+bitflags = "2.11"
 
 [lints]
 workspace = true

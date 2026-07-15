@@ -1,11 +1,13 @@
+use core::iter;
+
 use bit_field::BitField as _;
 use bitflags::bitflags;
 use ironrdp_core::{
-    cast_length, ensure_fixed_part_size, ensure_size, invalid_field_err, Decode, DecodeResult, Encode, EncodeResult,
-    ReadCursor, WriteCursor,
+    Decode, DecodeResult, Encode, EncodeResult, ReadCursor, WriteCursor, cast_length, ensure_fixed_part_size,
+    ensure_size, invalid_field_err,
 };
-use num_derive::{FromPrimitive, ToPrimitive};
-use num_traits::{FromPrimitive as _, ToPrimitive as _};
+use num_derive::FromPrimitive;
+use num_traits::FromPrimitive as _;
 
 use crate::codecs::rfx::Block;
 
@@ -26,6 +28,7 @@ const RECTANGLE_SIZE: usize = 8;
 ///
 /// [2.2.2.2.4]: https://learn.microsoft.com/pt-br/openspecs/windows_protocols/ms-rdprfx/bde1ce78-5d9e-44c1-8a15-5843fa12270a
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
 pub struct ContextPdu {
     pub flags: OperatingMode,
     pub entropy_algorithm: EntropyAlgorithm,
@@ -48,7 +51,7 @@ impl Encode for ContextPdu {
         properties.set_bits(0..3, self.flags.bits());
         properties.set_bits(3..5, COLOR_CONVERSION_ICT);
         properties.set_bits(5..9, CLW_XFORM_DWT_53_A);
-        properties.set_bits(9..13, self.entropy_algorithm.to_u16().unwrap());
+        properties.set_bits(9..13, self.entropy_algorithm.as_u16());
         properties.set_bits(13..15, SCALAR_QUANTIZATION);
         properties.set_bit(15, false); // reserved
         dst.write_u16(properties);
@@ -80,7 +83,7 @@ impl<'de> Decode<'de> for ContextPdu {
         }
 
         let properties = src.read_u16();
-        let flags = OperatingMode::from_bits_truncate(properties.get_bits(0..3));
+        let flags = OperatingMode::from_bits_retain(properties.get_bits(0..3));
         let color_conversion_transform = properties.get_bits(3..5);
         if color_conversion_transform != COLOR_CONVERSION_ICT {
             return Err(invalid_field_err!("cct", "Invalid color conversion transform"));
@@ -113,6 +116,7 @@ impl<'de> Decode<'de> for ContextPdu {
 ///
 /// [2.2.2.3.1]: https://learn.microsoft.com/pt-br/openspecs/windows_protocols/ms-rdprfx/7a938a26-3fc2-436b-bc84-09dfff59b5e7
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
 pub struct FrameBeginPdu {
     pub index: u32,
     pub number_of_regions: i16,
@@ -161,6 +165,7 @@ impl<'de> Decode<'de> for FrameBeginPdu {
 ///
 /// [2.2.2.3.1]: https://learn.microsoft.com/pt-br/openspecs/windows_protocols/ms-rdprfx/b4cb2676-0268-450b-ad32-72f66d0598e8
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
 pub struct FrameEndPdu;
 
 impl FrameEndPdu {
@@ -197,6 +202,7 @@ impl<'de> Decode<'de> for FrameEndPdu {
 ///
 /// [2.2.2.3.3]: https://learn.microsoft.com/pt-br/openspecs/windows_protocols/ms-rdprfx/23d2a1d6-1be0-4357-83eb-998b66ddd4d9
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
 pub struct RegionPdu {
     pub rectangles: Vec<RfxRectangle>,
 }
@@ -249,8 +255,8 @@ impl<'de> Decode<'de> for RegionPdu {
 
         ensure_size!(in: src, size: number_of_rectangles * RECTANGLE_SIZE);
 
-        let rectangles = (0..number_of_rectangles)
-            .map(|_| RfxRectangle::decode(src))
+        let rectangles = iter::repeat_with(|| RfxRectangle::decode(src))
+            .take(number_of_rectangles)
             .collect::<Result<Vec<_>, _>>()?;
 
         ensure_size!(in: src, size: 4);
@@ -273,6 +279,7 @@ impl<'de> Decode<'de> for RegionPdu {
 ///
 /// [2.2.2.3.4] https://learn.microsoft.com/pt-br/openspecs/windows_protocols/ms-rdprfx/7c926114-4bea-4c69-a9a1-caa6e88847a6
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
 pub struct TileSetPdu<'a> {
     pub entropy_algorithm: EntropyAlgorithm,
     pub quants: Vec<Quant>,
@@ -297,12 +304,12 @@ impl Encode for TileSetPdu<'_> {
         properties.set_bits(1..4, OperatingMode::empty().bits()); // The decoder MUST ignore this flag
         properties.set_bits(4..6, COLOR_CONVERSION_ICT);
         properties.set_bits(6..10, CLW_XFORM_DWT_53_A);
-        properties.set_bits(10..14, self.entropy_algorithm.to_u16().unwrap());
+        properties.set_bits(10..14, self.entropy_algorithm.as_u16());
         properties.set_bits(14..16, SCALAR_QUANTIZATION);
         dst.write_u16(properties);
 
         dst.write_u8(cast_length!("numQuant", self.quants.len())?);
-        dst.write_u8(TILE_SIZE as u8);
+        dst.write_u8(u8::try_from(TILE_SIZE).expect("TILE_SIZE value fits into u8"));
         dst.write_u16(cast_length!("numTiles", self.tiles.len())?);
 
         let tiles_data_size = self.tiles.iter().map(|t| Block::Tile(t.clone()).size()).sum::<usize>();
@@ -381,15 +388,15 @@ impl<'de> Decode<'de> for TileSetPdu<'de> {
             return Err(invalid_field_err!("tile_size", "Invalid tile size"));
         }
 
-        let number_of_tiles = src.read_u16();
-        let _tiles_data_size = src.read_u32() as usize;
+        let number_of_tiles = usize::from(src.read_u16());
+        let _tiles_data_size = src.read_u32();
 
-        let quants = (0..number_of_quants)
-            .map(|_| Quant::decode(src))
+        let quants = iter::repeat_with(|| Quant::decode(src))
+            .take(number_of_quants)
             .collect::<Result<Vec<_>, _>>()?;
 
-        let tiles = (0..number_of_tiles)
-            .map(|_| Block::decode(src))
+        let tiles = iter::repeat_with(|| Block::decode(src))
+            .take(number_of_tiles)
             .collect::<Result<Vec<_>, _>>()?;
 
         let tiles = tiles
@@ -411,6 +418,7 @@ impl<'de> Decode<'de> for TileSetPdu<'de> {
 ///
 /// [2.2.2.1.6]: https://learn.microsoft.com/pt-br/openspecs/windows_protocols/ms-rdprfx/26eb819a-955b-4b08-b3a0-997231170059
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
 pub struct RfxRectangle {
     pub x: u16,
     pub y: u16,
@@ -462,6 +470,7 @@ impl<'de> Decode<'de> for RfxRectangle {
 ///
 /// [2.2.2.1.5]: https://learn.microsoft.com/pt-br/openspecs/windows_protocols/ms-rdprfx/3e9c8af4-7539-4c9d-95de-14b1558b902c
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
 pub struct Quant {
     pub ll3: u8,
     pub lh3: u8,
@@ -542,24 +551,32 @@ impl Encode for Quant {
 
 impl<'de> Decode<'de> for Quant {
     fn decode(src: &mut ReadCursor<'de>) -> DecodeResult<Self> {
-        #![allow(clippy::similar_names)] // It’s hard to do better than ll3, lh3, etc without going overly verbose.
+        #![allow(
+            clippy::similar_names,
+            reason = "it’s hard to do better than ll3, lh3, etc without going overly verbose"
+        )]
+
         ensure_fixed_part_size!(in: src);
 
-        let level3 = src.read_u16();
-        let ll3 = level3.get_bits(0..4) as u8;
-        let lh3 = level3.get_bits(4..8) as u8;
-        let hl3 = level3.get_bits(8..12) as u8;
-        let hh3 = level3.get_bits(12..16) as u8;
+        let ll3lh3 = src.read_u8();
+        let ll3 = ll3lh3.get_bits(0..4);
+        let lh3 = ll3lh3.get_bits(4..8);
 
-        let level2_with_lh1 = src.read_u16();
-        let lh2 = level2_with_lh1.get_bits(0..4) as u8;
-        let hl2 = level2_with_lh1.get_bits(4..8) as u8;
-        let hh2 = level2_with_lh1.get_bits(8..12) as u8;
-        let lh1 = level2_with_lh1.get_bits(12..16) as u8;
+        let hl3hh3 = src.read_u8();
+        let hl3 = hl3hh3.get_bits(0..4);
+        let hh3 = hl3hh3.get_bits(4..8);
 
-        let level1 = src.read_u8();
-        let hl1 = level1.get_bits(0..4);
-        let hh1 = level1.get_bits(4..8);
+        let lh2hl2 = src.read_u8();
+        let lh2 = lh2hl2.get_bits(0..4);
+        let hl2 = lh2hl2.get_bits(4..8);
+
+        let hh2lh1 = src.read_u8();
+        let hh2 = hh2lh1.get_bits(0..4);
+        let lh1 = hh2lh1.get_bits(4..8);
+
+        let hl1hh1 = src.read_u8();
+        let hl1 = hl1hh1.get_bits(0..4);
+        let hh1 = hl1hh1.get_bits(4..8);
 
         Ok(Self {
             ll3,
@@ -579,6 +596,7 @@ impl<'de> Decode<'de> for Quant {
 ///
 /// [2.2.2.3.4.1]: https://learn.microsoft.com/pt-br/openspecs/windows_protocols/ms-rdprfx/89e669ed-b6dd-4591-a267-73a72bc6d84e
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
 pub struct Tile<'a> {
     pub y_quant_index: u8,
     pub cb_quant_index: u8,
@@ -666,16 +684,30 @@ impl<'de> Decode<'de> for Tile<'de> {
     }
 }
 
-#[derive(Debug, Copy, Clone, PartialEq, Eq, FromPrimitive, ToPrimitive)]
+#[derive(Debug, Copy, Clone, PartialEq, Eq, FromPrimitive)]
+#[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
 #[repr(u16)]
 pub enum EntropyAlgorithm {
     Rlgr1 = 0x01,
     Rlgr3 = 0x04,
 }
 
+impl EntropyAlgorithm {
+    #[expect(
+        clippy::as_conversions,
+        reason = "guarantees discriminant layout, and as is the only way to cast enum -> primitive"
+    )]
+    fn as_u16(self) -> u16 {
+        self as u16
+    }
+}
+
 bitflags! {
     #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+    #[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
     pub struct OperatingMode: u16 {
         const IMAGE_MODE = 0x02; // if not set, the codec is operating in video mode
+
+        const _ = !0;
     }
 }

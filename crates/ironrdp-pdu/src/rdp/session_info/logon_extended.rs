@@ -1,10 +1,10 @@
 use bitflags::bitflags;
 use ironrdp_core::{
-    cast_length, ensure_fixed_part_size, ensure_size, invalid_field_err, read_padding, Decode, DecodeResult, Encode,
-    EncodeResult, ReadCursor, WriteCursor,
+    Decode, DecodeResult, Encode, EncodeResult, ReadCursor, WriteCursor, cast_length, ensure_fixed_part_size,
+    ensure_size, invalid_field_err, read_padding,
 };
-use num_derive::{FromPrimitive, ToPrimitive};
-use num_traits::{FromPrimitive as _, ToPrimitive as _};
+use num_derive::FromPrimitive;
+use num_traits::FromPrimitive as _;
 
 const LOGON_EX_LENGTH_FIELD_SIZE: usize = 2;
 const LOGON_EX_FLAGS_FIELD_SIZE: usize = 4;
@@ -18,6 +18,7 @@ const AUTO_RECONNECT_RANDOM_BITS_SIZE: usize = 16;
 const LOGON_ERRORS_INFO_SIZE: usize = 8;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
 pub struct LogonInfoExtended {
     pub present_fields_flags: LogonExFlags,
     pub auto_reconnect: Option<ServerAutoReconnect>,
@@ -71,7 +72,7 @@ impl<'de> Decode<'de> for LogonInfoExtended {
         ensure_fixed_part_size!(in: src);
 
         let _self_length = src.read_u16();
-        let present_fields_flags = LogonExFlags::from_bits_truncate(src.read_u32());
+        let present_fields_flags = LogonExFlags::from_bits_retain(src.read_u32());
 
         let auto_reconnect = if present_fields_flags.contains(LogonExFlags::AUTO_RECONNECT_COOKIE) {
             Some(ServerAutoReconnect::decode(src)?)
@@ -97,6 +98,7 @@ impl<'de> Decode<'de> for LogonInfoExtended {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
 pub struct ServerAutoReconnect {
     pub logon_id: u32,
     pub random_bits: [u8; AUTO_RECONNECT_RANDOM_BITS_SIZE],
@@ -112,8 +114,8 @@ impl Encode for ServerAutoReconnect {
     fn encode(&self, dst: &mut WriteCursor<'_>) -> EncodeResult<()> {
         ensure_fixed_part_size!(in: dst);
 
-        dst.write_u32(AUTO_RECONNECT_PACKET_SIZE as u32);
-        dst.write_u32(AUTO_RECONNECT_PACKET_SIZE as u32);
+        dst.write_u32(u32::try_from(AUTO_RECONNECT_PACKET_SIZE).expect("AUTO_RECONNECT_PACKET_SIZE fits into u32"));
+        dst.write_u32(u32::try_from(AUTO_RECONNECT_PACKET_SIZE).expect("AUTO_RECONNECT_PACKET_SIZE fits into u32"));
         dst.write_u32(AUTO_RECONNECT_VERSION_1);
         dst.write_u32(self.logon_id);
         dst.write_slice(self.random_bits.as_ref());
@@ -136,7 +138,8 @@ impl<'de> Decode<'de> for ServerAutoReconnect {
 
         let _data_length = src.read_u32();
         let packet_length = src.read_u32();
-        if packet_length != AUTO_RECONNECT_PACKET_SIZE as u32 {
+        if packet_length != u32::try_from(AUTO_RECONNECT_PACKET_SIZE).expect("AUTO_RECONNECT_PACKET_SIZE fits into u32")
+        {
             return Err(invalid_field_err!("packetLen", "invalid auto-reconnect packet size"));
         }
 
@@ -156,6 +159,7 @@ impl<'de> Decode<'de> for ServerAutoReconnect {
 ///
 /// [Doc](https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpbcgr/845eb789-6edf-453a-8b0e-c976823d1f72)
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
 pub struct LogonErrorsInfo {
     pub error_type: LogonErrorNotificationType,
     pub error_data: LogonErrorNotificationData,
@@ -171,8 +175,8 @@ impl Encode for LogonErrorsInfo {
     fn encode(&self, dst: &mut WriteCursor<'_>) -> EncodeResult<()> {
         ensure_fixed_part_size!(in: dst);
 
-        dst.write_u32(LOGON_ERRORS_INFO_SIZE as u32);
-        dst.write_u32(self.error_type.to_u32().unwrap());
+        dst.write_u32(u32::try_from(LOGON_ERRORS_INFO_SIZE).expect("LOGON_ERRORS_INFO_SIZE fits into u32"));
+        dst.write_u32(self.error_type.as_u32());
         dst.write_u32(self.error_data.to_u32());
 
         Ok(())
@@ -206,14 +210,18 @@ impl<'de> Decode<'de> for LogonErrorsInfo {
 
 bitflags! {
     #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+    #[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
     pub struct LogonExFlags: u32 {
         const AUTO_RECONNECT_COOKIE = 0x0000_0001;
         const LOGON_ERRORS = 0x0000_0002;
+
+        const _ = !0;
     }
 }
 
 #[repr(u32)]
-#[derive(Debug, Clone, PartialEq, Eq, FromPrimitive, ToPrimitive)]
+#[derive(Debug, Copy, Clone, PartialEq, Eq, FromPrimitive)]
+#[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
 pub enum LogonErrorNotificationType {
     SessionBusyOptions = 0xFFFF_FFF8,
     DisconnectRefused = 0xFFFF_FFF9,
@@ -225,8 +233,19 @@ pub enum LogonErrorNotificationType {
     AccessDenied = 0xFFFF_FFFF,
 }
 
+impl LogonErrorNotificationType {
+    #[expect(
+        clippy::as_conversions,
+        reason = "guarantees discriminant layout, and as is the only way to cast enum -> primitive"
+    )]
+    fn as_u32(self) -> u32 {
+        self as u32
+    }
+}
+
 #[repr(u32)]
-#[derive(Debug, Clone, PartialEq, Eq, FromPrimitive, ToPrimitive)]
+#[derive(Debug, Copy, Clone, PartialEq, Eq, FromPrimitive)]
+#[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
 pub enum LogonErrorNotificationDataErrorCode {
     FailedBadPassword = 0x0000_0000,
     FailedUpdatePassword = 0x0000_0001,
@@ -234,7 +253,18 @@ pub enum LogonErrorNotificationDataErrorCode {
     Warning = 0x0000_0003,
 }
 
+impl LogonErrorNotificationDataErrorCode {
+    #[expect(
+        clippy::as_conversions,
+        reason = "guarantees discriminant layout, and as is the only way to cast enum -> primitive"
+    )]
+    fn as_u32(self) -> u32 {
+        self as u32
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
 pub enum LogonErrorNotificationData {
     ErrorCode(LogonErrorNotificationDataErrorCode),
     SessionId(u32),
@@ -243,7 +273,7 @@ pub enum LogonErrorNotificationData {
 impl LogonErrorNotificationData {
     pub fn to_u32(&self) -> u32 {
         match self {
-            LogonErrorNotificationData::ErrorCode(code) => code.to_u32().unwrap(),
+            LogonErrorNotificationData::ErrorCode(code) => code.as_u32(),
             LogonErrorNotificationData::SessionId(id) => *id,
         }
     }

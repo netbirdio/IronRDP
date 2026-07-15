@@ -1,5 +1,6 @@
 #![allow(unused_crate_dependencies)] // false positives because there is both a library and a binary
 #![allow(clippy::panic, reason = "panic is acceptable in tests")]
+#![allow(clippy::unwrap_used, reason = "unwrap is fine in tests")]
 //! Integration Tests (IT)
 //!
 //! Integration tests are all contained in this single crate, and organized in modules.
@@ -11,9 +12,13 @@
 //! Cargo will run all tests from a single binary in parallel, but
 //! binaries themselves are run sequentially.
 
+mod cfg;
 mod clipboard;
+mod connector;
 mod displaycontrol;
 mod dvc;
+mod echo;
+mod egfx;
 mod fuzz_regression;
 mod graphics;
 mod input;
@@ -21,7 +26,10 @@ mod pcb;
 mod pdu;
 mod propertyset;
 mod rdcleanpath;
+mod rdpdr;
+mod rdpeusb;
 mod rdpsnd;
 mod server;
 mod server_name;
 mod session;
+mod str_types;

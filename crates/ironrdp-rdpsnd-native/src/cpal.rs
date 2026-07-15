@@ -1,16 +1,18 @@
 use core::sync::atomic::{AtomicBool, Ordering};
 use core::time::Duration;
 use std::borrow::Cow;
-use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::Arc;
+use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread::{self, JoinHandle};
 
-use anyhow::{bail, Context as _};
 use cpal::traits::{DeviceTrait as _, HostTrait as _};
 use cpal::{SampleFormat, Stream, StreamConfig};
+use ironrdp_error::bail;
 use ironrdp_rdpsnd::client::RdpsndClientHandler;
 use ironrdp_rdpsnd::pdu::{AudioFormat, PitchPdu, VolumePdu, WaveFormat};
-use tracing::{debug, error, info, warn};
+use tracing::{debug, error, trace, warn};
+
+use crate::error::{RdpsndNativeError, RdpsndNativeErrorKind, RdpsndNativeResult};
 
 #[derive(Debug)]
 pub struct RdpsndBackend {
@@ -91,7 +93,7 @@ impl RdpsndClientHandler for RdpsndBackend {
                 let stream = match DecodeStream::new(&format, rx) {
                     Ok(stream) => stream,
                     Err(e) => {
-                        error!(error = format!("{e:#}"));
+                        error!(error = %e.report());
                         return;
                     }
                 };
@@ -124,7 +126,9 @@ impl RdpsndClientHandler for RdpsndBackend {
         if let Some(stream) = self.stream_handle.take() {
             self.stream_ended.store(true, Ordering::Relaxed);
             stream.thread().unpark();
-            stream.join().unwrap();
+            if let Err(err) = stream.join() {
+                error!(?err, "Failed to join a stream thread");
+            }
         }
     }
 }
@@ -132,57 +136,97 @@ impl RdpsndClientHandler for RdpsndBackend {
 #[doc(hidden)]
 pub struct DecodeStream {
     _dec_thread: Option<JoinHandle<()>>,
-    pub stream: Stream,
+    stream: Stream,
 }
 
 impl DecodeStream {
-    pub fn new(rx_format: &AudioFormat, mut rx: Receiver<Vec<u8>>) -> anyhow::Result<Self> {
+    pub fn new(rx_format: &AudioFormat, mut rx: Receiver<Vec<u8>>) -> RdpsndNativeResult<Self> {
         let mut dec_thread = None;
         match rx_format.format {
             #[cfg(feature = "opus")]
             WaveFormat::OPUS => {
                 let chan = match rx_format.n_channels {
-                    1 => opus::Channels::Mono,
-                    2 => opus::Channels::Stereo,
-                    _ => bail!("unsupported #channels for Opus"),
+                    1 => opus2::Channels::Mono,
+                    2 => opus2::Channels::Stereo,
+                    _ => bail!(
+                        "unsupported channel count for Opus",
+                        RdpsndNativeErrorKind::UnsupportedFormat,
+                    ),
                 };
                 let (dec_tx, dec_rx) = mpsc::channel();
-                let mut dec = opus::Decoder::new(rx_format.n_samples_per_sec, chan)?;
+                let mut dec = opus2::Decoder::new(rx_format.n_samples_per_sec, chan).map_err(|e| {
+                    RdpsndNativeError::new("creating Opus decoder", RdpsndNativeErrorKind::OpusInit).with_source(e)
+                })?;
                 dec_thread = Some(thread::spawn(move || {
                     while let Ok(pkt) = rx.recv() {
-                        let nb_samples = dec.get_nb_samples(&pkt).unwrap();
-                        let mut pcm = vec![0u8; nb_samples * chan as usize * size_of::<i16>()];
-                        dec.decode(&pkt, bytemuck::cast_slice_mut(pcm.as_mut_slice()), false)
-                            .unwrap();
-                        dec_tx.send(pcm).unwrap();
+                        let nb_samples = match dec.get_nb_samples(&pkt) {
+                            Ok(nb_samples) => nb_samples,
+                            Err(error) => {
+                                error!(?error, "Failed to get the number of samples of an Opus packet");
+                                continue;
+                            }
+                        };
+
+                        #[expect(
+                            clippy::as_conversions,
+                            reason = "opus::Channels has no conversions to usize implemented"
+                        )]
+                        let mut pcm_i16 = vec![0i16; nb_samples * chan as usize];
+                        if let Err(error) = dec.decode(&pkt, &mut pcm_i16, false) {
+                            error!(?error, "Failed to decode an Opus packet");
+                            continue;
+                        }
+                        // Vec<u8> is what the channel carries downstream. Reinterpreting
+                        // Vec<i16> -> Vec<u8> via cast_slice is safe (smaller alignment).
+                        // Allocating as Vec<i16> in the first place avoids the alignment
+                        // hazard of `bytemuck::cast_slice_mut::<u8, i16>` panicking when
+                        // the allocator hands back a u8 buffer that is not 2-byte aligned
+                        // (which manifested as a hard crash in #1202 under the burst of
+                        // malformed Opus packets generated by a server reboot).
+                        let pcm = bytemuck::cast_slice(&pcm_i16).to_vec();
+
+                        if dec_tx.send(pcm).is_err() {
+                            error!("Failed to send the decoded Opus packet over the channel");
+                            // If send has failed, it means that the receiver has been dropped.
+                            // There is no point in continuing the loop in this case.
+                            break;
+                        }
                     }
                 }));
                 rx = dec_rx;
             }
             WaveFormat::PCM => {}
-            _ => bail!("audio format not supported"),
+            _ => bail!(
+                "matching server-requested wave format",
+                RdpsndNativeErrorKind::UnsupportedFormat,
+            ),
         }
 
         let sample_format = match rx_format.bits_per_sample {
             8 => SampleFormat::U8,
             16 => SampleFormat::I16,
-            _ => {
-                bail!("only PCM 8/16 bits formats supported");
-            }
+            _ => bail!(
+                "only PCM 8/16 bit formats supported",
+                RdpsndNativeErrorKind::UnsupportedFormat,
+            ),
         };
 
         let host = cpal::default_host();
-        let device = host.default_output_device().context("no default output device")?;
-        let _supported_configs_range = device
-            .supported_output_configs()
-            .context("no supported output config")?;
-        let default_config = device.default_output_config()?;
+        let device = host
+            .default_output_device()
+            .ok_or_else(|| RdpsndNativeError::new("no default output device", RdpsndNativeErrorKind::AudioDevice))?;
+        let _supported_configs_range = device.supported_output_configs().map_err(|e| {
+            RdpsndNativeError::new("no supported output configs", RdpsndNativeErrorKind::AudioDevice).with_source(e)
+        })?;
+        let default_config = device.default_output_config().map_err(|e| {
+            RdpsndNativeError::new("default output config", RdpsndNativeErrorKind::AudioDevice).with_source(e)
+        })?;
         debug!(?default_config);
 
         let mut rx = RxBuffer::new(rx);
         let config = StreamConfig {
             channels: rx_format.n_channels,
-            sample_rate: cpal::SampleRate(rx_format.n_samples_per_sec),
+            sample_rate: rx_format.n_samples_per_sec,
             buffer_size: cpal::BufferSize::Default,
         };
         debug!(?config);
@@ -198,12 +242,18 @@ impl DecodeStream {
                 |error| error!(%error),
                 None,
             )
-            .context("failed to setup output stream")?;
+            .map_err(|e| {
+                RdpsndNativeError::new("building cpal output stream", RdpsndNativeErrorKind::StreamBuild).with_source(e)
+            })?;
 
         Ok(Self {
             _dec_thread: dec_thread,
             stream,
         })
+    }
+
+    pub fn stream(&self) -> &Stream {
+        &self.stream
     }
 }
 
@@ -239,7 +289,7 @@ impl RxBuffer {
             }
 
             let Some(ref last) = self.last else {
-                info!("Playback rx underrun");
+                trace!("Playback rx underrun");
                 return;
             };
 

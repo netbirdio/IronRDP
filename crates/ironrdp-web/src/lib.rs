@@ -12,6 +12,7 @@
 extern crate chrono as _;
 extern crate getrandom as _;
 extern crate getrandom2 as _;
+extern crate getrandom4 as _;
 extern crate time as _;
 
 mod canvas;
@@ -20,6 +21,7 @@ mod error;
 mod image;
 mod input;
 mod network_client;
+mod printer;
 mod rdp_file;
 mod session;
 

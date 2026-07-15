@@ -1,22 +1,25 @@
 use std::sync::Arc;
 
-use ironrdp_core::{decode_cursor, DecodeErrorKind, ReadCursor, WriteBuf};
+use ironrdp_bulk::BulkCompressor;
+use ironrdp_core::{DecodeErrorKind, ReadCursor, WriteBuf, decode_cursor};
 use ironrdp_graphics::image_processing::PixelFormat;
 use ironrdp_graphics::pointer::{DecodedPointer, PointerBitmapTarget};
 use ironrdp_graphics::rdp6::BitmapStreamDecoder;
 use ironrdp_graphics::rle::RlePixelFormat;
+use ironrdp_pdu::bitmap::BitmapUpdateData;
 use ironrdp_pdu::codecs::rfx::FrameAcknowledgePdu;
 use ironrdp_pdu::fast_path::{FastPathHeader, FastPathUpdate, FastPathUpdatePdu, Fragmentation};
 use ironrdp_pdu::geometry::{InclusiveRectangle, Rectangle as _};
 use ironrdp_pdu::pointer::PointerUpdateData;
-use ironrdp_pdu::rdp::capability_sets::{CodecId, CODEC_ID_NONE, CODEC_ID_REMOTEFX};
-use ironrdp_pdu::rdp::headers::ShareDataPdu;
+use ironrdp_pdu::rdp::capability_sets::{CODEC_ID_NONE, CODEC_ID_REMOTEFX, CodecId};
+use ironrdp_pdu::rdp::headers::{CompressionFlags, ShareDataPdu};
 use ironrdp_pdu::surface_commands::{FrameAction, FrameMarkerPdu, SurfaceCommand};
 use tracing::{debug, trace, warn};
 
 use crate::image::DecodedImage;
+use crate::palette::Palette;
 use crate::pointer::PointerCache;
-use crate::{custom_err, reason_err, rfx, SessionError, SessionErrorExt as _, SessionResult};
+use crate::{SessionError, SessionErrorExt as _, SessionResult, custom_err, reason_err, rfx};
 
 #[derive(Debug)]
 pub enum UpdateKind {
@@ -38,6 +41,11 @@ pub struct Processor {
     mouse_pos_update: Option<(u16, u16)>,
     enable_server_pointer: bool,
     pointer_software_rendering: bool,
+    /// Bulk decompressor for server-to-client compressed PDUs.
+    /// `None` when compression was not negotiated.
+    bulk_decompressor: Option<BulkCompressor>,
+    /// Current 8bpp color palette. Updated by Palette fast-path updates.
+    palette: Palette,
     #[cfg(feature = "qoiz")]
     zdctx: zstd_safe::DCtx<'static>,
 }
@@ -67,17 +75,71 @@ impl Processor {
         let header = decode_cursor::<FastPathHeader>(&mut input).map_err(SessionError::decode)?;
         trace!(fast_path_header = ?header, "Received Fast-Path packet");
 
-        let update_pdu = decode_cursor::<FastPathUpdatePdu<'_>>(&mut input).map_err(SessionError::decode)?;
+        // A single FastPath output PDU can contain multiple updates.
+        // Loop over all updates within the PDU payload.
+        while !input.is_empty() {
+            let update_result = self.process_single_update(&mut input, image, output)?;
+            processor_updates.extend(update_result);
+        }
+
+        Ok(processor_updates)
+    }
+
+    /// Process a single FastPath update from the cursor, advancing past it.
+    fn process_single_update(
+        &mut self,
+        input: &mut ReadCursor<'_>,
+        image: &mut DecodedImage,
+        output: &mut WriteBuf,
+    ) -> SessionResult<Vec<UpdateKind>> {
+        let mut processor_updates = Vec::new();
+
+        let update_pdu = decode_cursor::<FastPathUpdatePdu<'_>>(input).map_err(SessionError::decode)?;
         trace!(fast_path_update_fragmentation = ?update_pdu.fragmentation);
 
-        let processed_complete_data = self
-            .complete_data
-            .process_data(update_pdu.data, update_pdu.fragmentation);
+        // Decompress the payload if the server sent it compressed.
+        let decompressed_data;
+        let payload = if let Some(flags) = update_pdu.compression_flags {
+            if flags.contains(CompressionFlags::COMPRESSED) || flags.contains(CompressionFlags::FLUSHED) {
+                let bulk_flags =
+                    u32::from(flags.bits()) | u32::from(update_pdu.compression_type.map_or(0, |ct| ct.as_u8()));
+
+                if let Some(ref mut decompressor) = self.bulk_decompressor {
+                    let decompressed = decompressor
+                        .decompress(update_pdu.data, bulk_flags)
+                        .map_err(|e| reason_err!("FastPath", "bulk decompression failed: {}", e))?;
+                    // Copy decompressed data before accessing metrics (releases the mutable borrow).
+                    decompressed_data = decompressed.to_vec();
+                    debug!(
+                        compressed_size = update_pdu.data.len(),
+                        decompressed_size = decompressed_data.len(),
+                        compression_type = ?update_pdu.compression_type,
+                        compression_ratio = format_args!("{:.2}x", decompressor.compression_ratio()),
+                        total_compressed = decompressor.total_compressed_bytes(),
+                        total_uncompressed = decompressor.total_uncompressed_bytes(),
+                        "Decompressed FastPath update"
+                    );
+                    decompressed_data.as_slice()
+                } else {
+                    warn!("Received compressed FastPath data but no decompressor is configured");
+                    update_pdu.data
+                }
+            } else {
+                // Compression flags present but COMPRESSED bit not set — pass data through.
+                // Still need to inform the decompressor of FLUSHED/AT_FRONT flags even
+                // without compressed payload.
+                update_pdu.data
+            }
+        } else {
+            update_pdu.data
+        };
+
+        let processed_complete_data = self.complete_data.process_data(payload, update_pdu.fragmentation);
 
         let update_code = update_pdu.update_code;
 
         let Some(data) = processed_complete_data else {
-            return Ok(Vec::new());
+            return Ok(processor_updates);
         };
 
         let update = FastPathUpdate::decode_with_code(data.as_slice(), update_code);
@@ -90,216 +152,283 @@ impl Processor {
             }
             Ok(FastPathUpdate::Bitmap(bitmap_update)) => {
                 trace!("Received bitmap update");
-
-                let mut buf = Vec::new();
-                let mut update_kind = UpdateKind::None;
-
-                for update in bitmap_update.rectangles {
-                    trace!("{update:?}");
-                    buf.clear();
-
-                    // Bitmap data is either compressed or uncompressed, depending
-                    // on whether the BITMAP_COMPRESSION flag is present in the
-                    // flags field.
-                    let update_rectangle = if update
-                        .compression_flags
-                        .contains(ironrdp_pdu::bitmap::Compression::BITMAP_COMPRESSION)
-                    {
-                        if update.bits_per_pixel == 32 {
-                            // Compressed bitmaps at a color depth of 32 bpp are compressed using RDP 6.0
-                            // Bitmap Compression and stored inside an RDP 6.0 Bitmap Compressed Stream
-                            // structure ([MS-RDPEGDI] section 2.2.2.5.1).
-                            debug!("32 bpp compressed RDP6_BITMAP_STREAM");
-
-                            match self.bitmap_stream_decoder.decode_bitmap_stream_to_rgb24(
-                                update.bitmap_data,
-                                &mut buf,
-                                usize::from(update.width),
-                                usize::from(update.height),
-                            ) {
-                                Ok(()) => image.apply_rgb24(&buf, &update.rectangle, true)?,
-                                Err(err) => {
-                                    warn!("Invalid RDP6_BITMAP_STREAM: {err}");
-                                    update.rectangle.clone()
-                                }
-                            }
-                        } else {
-                            // Compressed bitmaps not in 32 bpp format are compressed using Interleaved
-                            // RLE and encapsulated in an RLE Compressed Bitmap Stream structure (section
-                            // 2.2.9.1.1.3.1.2.4).
-                            debug!(bpp = update.bits_per_pixel, "Non-32 bpp compressed RLE_BITMAP_STREAM",);
-
-                            match ironrdp_graphics::rle::decompress(
-                                update.bitmap_data,
-                                &mut buf,
-                                usize::from(update.width),
-                                usize::from(update.height),
-                                usize::from(update.bits_per_pixel),
-                            ) {
-                                Ok(RlePixelFormat::Rgb16) => image.apply_rgb16_bitmap(&buf, &update.rectangle)?,
-
-                                // TODO: support other pixel formats…
-                                Ok(format @ (RlePixelFormat::Rgb8 | RlePixelFormat::Rgb15 | RlePixelFormat::Rgb24)) => {
-                                    warn!("Received RLE-compressed bitmap with unsupported color depth: {format:?}");
-                                    update.rectangle.clone()
-                                }
-
-                                Err(e) => {
-                                    warn!("Invalid RLE-compressed bitmap: {e}");
-                                    update.rectangle.clone()
-                                }
-                            }
-                        }
-                    } else {
-                        // Uncompressed bitmap data is formatted as a bottom-up, left-to-right series of
-                        // pixels. Each pixel is a whole number of bytes. Each row contains a multiple of
-                        // four bytes (including up to three bytes of padding, as necessary).
-                        trace!("Uncompressed raw bitmap");
-
-                        match update.bits_per_pixel {
-                            16 => image.apply_rgb16_bitmap(update.bitmap_data, &update.rectangle)?,
-                            // TODO: support other pixel formats…
-                            unsupported => {
-                                warn!("Invalid raw bitmap with {unsupported} bytes per pixels");
-                                update.rectangle.clone()
-                            }
-                        }
-                    };
-
-                    match update_kind {
-                        UpdateKind::Region(current) => {
-                            update_kind = UpdateKind::Region(current.union(&update_rectangle))
-                        }
-                        _ => update_kind = UpdateKind::Region(update_rectangle),
-                    }
-                }
-
-                processor_updates.push(update_kind);
+                let updates = self.process_bitmap_update(image, bitmap_update)?;
+                processor_updates.extend(updates);
             }
             Ok(FastPathUpdate::Pointer(update)) => {
-                if !self.enable_server_pointer {
-                    return Ok(processor_updates);
-                }
-
-                let bitmap_target = if self.pointer_software_rendering {
-                    PointerBitmapTarget::Software
-                } else {
-                    PointerBitmapTarget::Accelerated
-                };
-
-                match update {
-                    PointerUpdateData::SetHidden => {
-                        processor_updates.push(UpdateKind::PointerHidden);
-                        if self.pointer_software_rendering && !self.use_system_pointer {
-                            self.use_system_pointer = true;
-                            if let Some(rect) = image.hide_pointer()? {
-                                processor_updates.push(UpdateKind::Region(rect));
-                            }
-                        }
-                    }
-                    PointerUpdateData::SetDefault => {
-                        processor_updates.push(UpdateKind::PointerDefault);
-                        if self.pointer_software_rendering && !self.use_system_pointer {
-                            self.use_system_pointer = true;
-                            if let Some(rect) = image.hide_pointer()? {
-                                processor_updates.push(UpdateKind::Region(rect));
-                            }
-                        }
-                    }
-                    PointerUpdateData::SetPosition(position) => {
-                        if self.use_system_pointer || !self.pointer_software_rendering {
-                            processor_updates.push(UpdateKind::PointerPosition {
-                                x: position.x,
-                                y: position.y,
-                            });
-                        } else if let Some(rect) = image.move_pointer(position.x, position.y)? {
-                            processor_updates.push(UpdateKind::Region(rect));
-                        }
-                    }
-                    PointerUpdateData::Color(pointer) => {
-                        let cache_index = pointer.cache_index;
-
-                        let decoded_pointer = Arc::new(
-                            DecodedPointer::decode_color_pointer_attribute(&pointer, bitmap_target)
-                                .expect("Failed to decode color pointer attribute"),
-                        );
-
-                        let _ = self
-                            .pointer_cache
-                            .insert(usize::from(cache_index), Arc::clone(&decoded_pointer));
-
-                        if !self.pointer_software_rendering {
-                            processor_updates.push(UpdateKind::PointerBitmap(Arc::clone(&decoded_pointer)));
-                        } else if let Some(rect) = image.update_pointer(decoded_pointer)? {
-                            processor_updates.push(UpdateKind::Region(rect));
-                        }
-                    }
-                    PointerUpdateData::Cached(cached) => {
-                        let cache_index = cached.cache_index;
-
-                        if let Some(cached_pointer) = self.pointer_cache.get(usize::from(cache_index)) {
-                            // Disable system pointer
-                            processor_updates.push(UpdateKind::PointerHidden);
-                            self.use_system_pointer = false;
-                            // Send graphics update
-                            if !self.pointer_software_rendering {
-                                processor_updates.push(UpdateKind::PointerBitmap(Arc::clone(&cached_pointer)));
-                            } else if let Some(rect) = image.update_pointer(cached_pointer)? {
-                                processor_updates.push(UpdateKind::Region(rect));
-                            } else {
-                                // In case pointer was hidden previously
-                                if let Some(rect) = image.show_pointer()? {
-                                    processor_updates.push(UpdateKind::Region(rect));
-                                }
-                            }
-                        } else {
-                            warn!("Cached pointer not found {}", cache_index);
-                        }
-                    }
-                    PointerUpdateData::New(pointer) => {
-                        let cache_index = pointer.color_pointer.cache_index;
-
-                        let decoded_pointer = Arc::new(
-                            DecodedPointer::decode_pointer_attribute(&pointer, bitmap_target)
-                                .expect("Failed to decode pointer attribute"),
-                        );
-
-                        let _ = self
-                            .pointer_cache
-                            .insert(usize::from(cache_index), Arc::clone(&decoded_pointer));
-
-                        if !self.pointer_software_rendering {
-                            processor_updates.push(UpdateKind::PointerBitmap(Arc::clone(&decoded_pointer)));
-                        } else if let Some(rect) = image.update_pointer(decoded_pointer)? {
-                            processor_updates.push(UpdateKind::Region(rect));
-                        }
-                    }
-                    PointerUpdateData::Large(pointer) => {
-                        let cache_index = pointer.cache_index;
-
-                        let decoded_pointer: Arc<DecodedPointer> = Arc::new(
-                            DecodedPointer::decode_large_pointer_attribute(&pointer, bitmap_target)
-                                .expect("Failed to decode large pointer attribute"),
-                        );
-
-                        let _ = self
-                            .pointer_cache
-                            .insert(usize::from(cache_index), Arc::clone(&decoded_pointer));
-
-                        if !self.pointer_software_rendering {
-                            processor_updates.push(UpdateKind::PointerBitmap(Arc::clone(&decoded_pointer)));
-                        } else if let Some(rect) = image.update_pointer(decoded_pointer)? {
-                            processor_updates.push(UpdateKind::Region(rect));
-                        }
-                    }
-                };
+                let updates = self.process_pointer_update(image, update)?;
+                processor_updates.extend(updates);
+            }
+            Ok(FastPathUpdate::Palette(palette_data)) => {
+                trace!("Received palette update");
+                self.palette.process_update(palette_data);
             }
             Err(e) => {
-                if let DecodeErrorKind::InvalidField { field, reason } = e.kind {
+                // FIXME: This seems to be a way of special-handling the error case in FastPathUpdate::decode_cursor_with_code
+                // to ignore the unsupported update PDUs, but this is a fragile logic and the rationale behind it is not
+                // obvious.
+                if let DecodeErrorKind::InvalidField { field, reason } = e.kind() {
                     warn!(field, reason, "Received invalid Fast-Path update");
                     processor_updates.push(UpdateKind::None);
                 } else {
                     return Err(custom_err!("Fast-Path", e));
+                }
+            }
+        };
+
+        Ok(processor_updates)
+    }
+
+    /// Process a bitmap update, shared between fast-path and slow-path pipelines.
+    pub fn process_bitmap_update(
+        &mut self,
+        image: &mut DecodedImage,
+        bitmap_update: BitmapUpdateData<'_>,
+    ) -> SessionResult<Vec<UpdateKind>> {
+        let mut buf = Vec::new();
+        let mut update_kind = UpdateKind::None;
+
+        for update in bitmap_update.rectangles {
+            trace!("{update:?}");
+            buf.clear();
+
+            // The apply_* functions use the destination rectangle width as the
+            // source row stride. Some servers (e.g. xrdp) align the bitmap width
+            // up to a multiple of 4, making update.width wider than the rectangle;
+            // the extra right-hand columns must be trimmed or every row is read
+            // short and the image shears diagonally.
+            let bmp_width = usize::from(update.width);
+            let rect_width = usize::from(update.rectangle.width());
+
+            // Bitmap data is either compressed or uncompressed, depending
+            // on whether the BITMAP_COMPRESSION flag is present in the
+            // flags field.
+            let update_rectangle = if update
+                .compression_flags
+                .contains(ironrdp_pdu::bitmap::Compression::BITMAP_COMPRESSION)
+            {
+                if update.bits_per_pixel == 32 {
+                    // Compressed bitmaps at a color depth of 32 bpp are compressed using RDP 6.0
+                    // Bitmap Compression and stored inside an RDP 6.0 Bitmap Compressed Stream
+                    // structure ([MS-RDPEGDI] section 2.2.2.5.1).
+                    debug!("32 bpp compressed RDP6_BITMAP_STREAM");
+
+                    match self.bitmap_stream_decoder.decode_bitmap_stream_to_rgb24(
+                        update.bitmap_data,
+                        &mut buf,
+                        usize::from(update.width),
+                        usize::from(update.height),
+                    ) {
+                        Ok(()) => {
+                            narrow_rows_in_place(&mut buf, bmp_width, rect_width, 3);
+                            image.apply_rgb24(&buf, &update.rectangle, true)?
+                        }
+                        Err(err) => {
+                            warn!("Invalid RDP6_BITMAP_STREAM: {err}");
+                            update.rectangle.clone()
+                        }
+                    }
+                } else {
+                    // Compressed bitmaps not in 32 bpp format are compressed using Interleaved
+                    // RLE and encapsulated in an RLE Compressed Bitmap Stream structure (section
+                    // 2.2.9.1.1.3.1.2.4).
+                    debug!(bpp = update.bits_per_pixel, "Non-32 bpp compressed RLE_BITMAP_STREAM",);
+
+                    match ironrdp_graphics::rle::decompress(
+                        update.bitmap_data,
+                        &mut buf,
+                        usize::from(update.width),
+                        usize::from(update.height),
+                        usize::from(update.bits_per_pixel),
+                    ) {
+                        Ok(RlePixelFormat::Rgb16) => {
+                            narrow_rows_in_place(&mut buf, bmp_width, rect_width, 2);
+                            image.apply_rgb16_bitmap(&buf, &update.rectangle)?
+                        }
+                        Ok(RlePixelFormat::Rgb15) => {
+                            narrow_rows_in_place(&mut buf, bmp_width, rect_width, 2);
+                            image.apply_rgb15_bitmap(&buf, &update.rectangle)?
+                        }
+                        Ok(RlePixelFormat::Rgb24) => {
+                            narrow_rows_in_place(&mut buf, bmp_width, rect_width, 3);
+                            image.apply_bgr24_bitmap(&buf, &update.rectangle)?
+                        }
+                        Ok(RlePixelFormat::Rgb8) => {
+                            narrow_rows_in_place(&mut buf, bmp_width, rect_width, 1);
+                            image.apply_rgb8_with_palette(&buf, &update.rectangle, self.palette.colors())?
+                        }
+
+                        Err(e) => {
+                            warn!("Invalid RLE-compressed bitmap: {e}");
+                            update.rectangle.clone()
+                        }
+                    }
+                }
+            } else {
+                // Uncompressed bitmap data is formatted as a bottom-up, left-to-right series of
+                // pixels. Each pixel is a whole number of bytes. Each row contains a multiple of
+                // four bytes (including up to three bytes of padding, as necessary).
+                // [MS-RDPBCGR] 2.2.9.1.1.3.1.2.2
+                trace!("Uncompressed raw bitmap");
+
+                let bpp = usize::from(update.bits_per_pixel);
+                let bytes_per_pixel = bpp.div_ceil(8);
+                let row_bytes = bmp_width * bytes_per_pixel;
+                let padded_row_bytes = (row_bytes + 3) & !3;
+                let dst_row_bytes = rect_width * bytes_per_pixel;
+
+                // Strip per-row 4-byte padding and any right-hand columns beyond
+                // the destination rectangle, leaving tightly packed rows exactly
+                // rect_width pixels wide (what the apply functions expect).
+                buf.clear();
+                for row in update.bitmap_data.chunks(padded_row_bytes) {
+                    let end = dst_row_bytes.min(row.len());
+                    buf.extend_from_slice(&row[..end]);
+                }
+
+                match update.bits_per_pixel {
+                    8 => image.apply_rgb8_with_palette(&buf, &update.rectangle, self.palette.colors())?,
+                    15 => image.apply_rgb15_bitmap(&buf, &update.rectangle)?,
+                    16 => image.apply_rgb16_bitmap(&buf, &update.rectangle)?,
+                    24 => image.apply_bgr24_bitmap(&buf, &update.rectangle)?,
+                    32 => image.apply_rgb32_bitmap(&buf, PixelFormat::BgrX32, &update.rectangle)?,
+                    _ => {
+                        warn!("Unsupported uncompressed bitmap depth: {bpp} bpp");
+                        update.rectangle.clone()
+                    }
+                }
+            };
+
+            match update_kind {
+                UpdateKind::Region(current) => update_kind = UpdateKind::Region(current.union(&update_rectangle)),
+                _ => update_kind = UpdateKind::Region(update_rectangle),
+            }
+        }
+
+        Ok(vec![update_kind])
+    }
+
+    /// Process a pointer update, shared between fast-path and slow-path pipelines.
+    pub fn process_pointer_update(
+        &mut self,
+        image: &mut DecodedImage,
+        update: PointerUpdateData<'_>,
+    ) -> SessionResult<Vec<UpdateKind>> {
+        let mut processor_updates = Vec::new();
+
+        if !self.enable_server_pointer {
+            return Ok(processor_updates);
+        }
+
+        let bitmap_target = if self.pointer_software_rendering {
+            PointerBitmapTarget::Software
+        } else {
+            PointerBitmapTarget::Accelerated
+        };
+
+        match update {
+            PointerUpdateData::SetHidden => {
+                processor_updates.push(UpdateKind::PointerHidden);
+                if self.pointer_software_rendering && !self.use_system_pointer {
+                    self.use_system_pointer = true;
+                    if let Some(rect) = image.hide_pointer()? {
+                        processor_updates.push(UpdateKind::Region(rect));
+                    }
+                }
+            }
+            PointerUpdateData::SetDefault => {
+                processor_updates.push(UpdateKind::PointerDefault);
+                if self.pointer_software_rendering && !self.use_system_pointer {
+                    self.use_system_pointer = true;
+                    if let Some(rect) = image.hide_pointer()? {
+                        processor_updates.push(UpdateKind::Region(rect));
+                    }
+                }
+            }
+            PointerUpdateData::SetPosition(position) => {
+                if self.use_system_pointer || !self.pointer_software_rendering {
+                    processor_updates.push(UpdateKind::PointerPosition {
+                        x: position.x,
+                        y: position.y,
+                    });
+                } else if let Some(rect) = image.move_pointer(position.x, position.y)? {
+                    processor_updates.push(UpdateKind::Region(rect));
+                }
+            }
+            PointerUpdateData::Color(pointer) => {
+                let cache_index = pointer.cache_index;
+
+                let decoded_pointer = Arc::new(
+                    DecodedPointer::decode_color_pointer_attribute(&pointer, bitmap_target)
+                        .map_err(|e| SessionError::custom("failed to decode color pointer attribute", e))?,
+                );
+
+                let _ = self
+                    .pointer_cache
+                    .insert(usize::from(cache_index), Arc::clone(&decoded_pointer));
+
+                if !self.pointer_software_rendering {
+                    processor_updates.push(UpdateKind::PointerBitmap(Arc::clone(&decoded_pointer)));
+                } else if let Some(rect) = image.update_pointer(decoded_pointer)? {
+                    processor_updates.push(UpdateKind::Region(rect));
+                }
+            }
+            PointerUpdateData::Cached(cached) => {
+                let cache_index = cached.cache_index;
+
+                if let Some(cached_pointer) = self.pointer_cache.get(usize::from(cache_index)) {
+                    // Disable system pointer
+                    processor_updates.push(UpdateKind::PointerHidden);
+                    self.use_system_pointer = false;
+                    // Send graphics update
+                    if !self.pointer_software_rendering {
+                        processor_updates.push(UpdateKind::PointerBitmap(Arc::clone(&cached_pointer)));
+                    } else if let Some(rect) = image.update_pointer(cached_pointer)? {
+                        processor_updates.push(UpdateKind::Region(rect));
+                    } else {
+                        // In case pointer was hidden previously
+                        if let Some(rect) = image.show_pointer()? {
+                            processor_updates.push(UpdateKind::Region(rect));
+                        }
+                    }
+                } else {
+                    warn!("Cached pointer not found {}", cache_index);
+                }
+            }
+            PointerUpdateData::New(pointer) => {
+                let cache_index = pointer.color_pointer.cache_index;
+
+                let decoded_pointer = Arc::new(
+                    DecodedPointer::decode_pointer_attribute(&pointer, bitmap_target)
+                        .map_err(|e| SessionError::custom("failed to decode pointer attribute", e))?,
+                );
+
+                let _ = self
+                    .pointer_cache
+                    .insert(usize::from(cache_index), Arc::clone(&decoded_pointer));
+
+                if !self.pointer_software_rendering {
+                    processor_updates.push(UpdateKind::PointerBitmap(Arc::clone(&decoded_pointer)));
+                } else if let Some(rect) = image.update_pointer(decoded_pointer)? {
+                    processor_updates.push(UpdateKind::Region(rect));
+                }
+            }
+            PointerUpdateData::Large(pointer) => {
+                let cache_index = pointer.cache_index;
+
+                let decoded_pointer: Arc<DecodedPointer> = Arc::new(
+                    DecodedPointer::decode_large_pointer_attribute(&pointer, bitmap_target)
+                        .map_err(|e| SessionError::custom("failed to decode large pointer attribute", e))?,
+                );
+
+                let _ = self
+                    .pointer_cache
+                    .insert(usize::from(cache_index), Arc::clone(&decoded_pointer));
+
+                if !self.pointer_software_rendering {
+                    processor_updates.push(UpdateKind::PointerBitmap(Arc::clone(&decoded_pointer)));
+                } else if let Some(rect) = image.update_pointer(decoded_pointer)? {
+                    processor_updates.push(UpdateKind::Region(rect));
                 }
             }
         };
@@ -342,18 +471,22 @@ impl Processor {
                     match codec_id {
                         CODEC_ID_NONE => {
                             let ext_data = bits.extended_bitmap_data;
-                            match ext_data.bpp {
-                                32 => {
-                                    let rectangle =
-                                        image.apply_rgb32_bitmap(ext_data.data, PixelFormat::BgrX32, &destination)?;
-                                    update_rectangle = update_rectangle
-                                        .map(|rect: InclusiveRectangle| rect.union(&rectangle))
-                                        .or(Some(rectangle));
+                            let rectangle = match ext_data.bpp {
+                                8 => {
+                                    image.apply_rgb8_with_palette(ext_data.data, &destination, self.palette.colors())?
                                 }
+                                15 => image.apply_rgb15_bitmap(ext_data.data, &destination)?,
+                                16 => image.apply_rgb16_bitmap(ext_data.data, &destination)?,
+                                24 => image.apply_bgr24_bitmap(ext_data.data, &destination)?,
+                                32 => image.apply_rgb32_bitmap(ext_data.data, PixelFormat::BgrX32, &destination)?,
                                 bpp => {
-                                    warn!("Unsupported bpp: {bpp}")
+                                    warn!("Unsupported surface CODEC_ID_NONE bpp: {bpp}");
+                                    continue;
                                 }
-                            }
+                            };
+                            update_rectangle = update_rectangle
+                                .map(|rect: InclusiveRectangle| rect.union(&rectangle))
+                                .or(Some(rectangle));
                         }
                         CODEC_ID_REMOTEFX => {
                             let mut data = ReadCursor::new(bits.extended_bitmap_data.data);
@@ -415,6 +548,30 @@ impl Processor {
     }
 }
 
+// narrow_rows_in_place trims a tightly packed, row-major pixel buffer whose
+// rows are `src_width_px` pixels wide down to `dst_width_px` pixels, dropping
+// the right-hand padding columns some servers add when aligning bitmap width up
+// to a multiple of 4. Row order is preserved. No-op when the widths already
+// match or the destination is wider.
+fn narrow_rows_in_place(buf: &mut Vec<u8>, src_width_px: usize, dst_width_px: usize, bytes_per_px: usize) {
+    if dst_width_px >= src_width_px || src_width_px == 0 {
+        return;
+    }
+    let src_stride = src_width_px * bytes_per_px;
+    let dst_stride = dst_width_px * bytes_per_px;
+    if src_stride == 0 {
+        return;
+    }
+    let mut write = 0;
+    let mut read = 0;
+    while read + dst_stride <= buf.len() {
+        buf.copy_within(read..read + dst_stride, write);
+        write += dst_stride;
+        read += src_stride;
+    }
+    buf.truncate(write);
+}
+
 #[cfg(feature = "qoi")]
 fn qoi_apply(
     image: &mut DecodedImage,
@@ -423,31 +580,55 @@ fn qoi_apply(
     update_rectangle: &mut Option<InclusiveRectangle>,
 ) -> SessionResult<()> {
     let (header, decoded) = qoi::decode_to_vec(data).map_err(|e| reason_err!("QOI decode", "{}", e))?;
-    match header.channels {
-        qoi::Channels::Rgb => {
-            let rectangle = image.apply_rgb24(&decoded, &destination, false)?;
 
-            *update_rectangle = update_rectangle
-                .as_ref()
-                .map(|rect: &InclusiveRectangle| rect.union(&rectangle))
-                .or(Some(rectangle));
-        }
-        qoi::Channels::Rgba => {
-            warn!("Unsupported RGBA QOI data");
-        }
+    // Guard against a decoded buffer that doesn't match the destination
+    // rectangle. `apply_rgb24`/`apply_rgba32` derive the row count from the
+    // decoded length, and the only bounds check downstream (`rect_fits`)
+    // validates the rectangle against the image, not the buffer against the
+    // rectangle. A malformed/oversized QOI payload would otherwise drive the
+    // per-row index past `self.data` and panic (client-side DoS).
+    let channels = match header.channels {
+        qoi::Channels::Rgb => 3,
+        qoi::Channels::Rgba => 4,
+    };
+    let expected = usize::from(destination.width()) * usize::from(destination.height()) * channels;
+    if decoded.len() != expected {
+        return Err(reason_err!(
+            "QOI decode",
+            "decoded {} bytes, expected {} for {}x{} ({} channels)",
+            decoded.len(),
+            expected,
+            destination.width(),
+            destination.height(),
+            channels
+        ));
     }
+
+    let rectangle = match header.channels {
+        qoi::Channels::Rgb => image.apply_rgb24(&decoded, &destination, false)?,
+        qoi::Channels::Rgba => image.apply_rgba32(&decoded, &destination, false)?,
+    };
+
+    *update_rectangle = update_rectangle
+        .as_ref()
+        .map(|rect: &InclusiveRectangle| rect.union(&rectangle))
+        .or(Some(rectangle));
     Ok(())
 }
 
 pub struct ProcessorBuilder {
     pub io_channel_id: u16,
     pub user_channel_id: u16,
+    pub share_id: u32,
     /// Ignore server pointer updates.
     pub enable_server_pointer: bool,
     /// Use software rendering mode for pointer bitmap generation. When this option is active,
     /// `UpdateKind::PointerBitmap` will not be generated. Remote pointer will be drawn
     /// via software rendering on top of the output image.
     pub pointer_software_rendering: bool,
+    /// Bulk decompressor for server-to-client compressed PDUs.
+    /// `None` when compression was not negotiated.
+    pub bulk_decompressor: Option<BulkCompressor>,
 }
 
 impl ProcessorBuilder {
@@ -455,13 +636,15 @@ impl ProcessorBuilder {
         Processor {
             complete_data: CompleteData::new(),
             rfx_handler: rfx::DecodingContext::new(),
-            marker_processor: FrameMarkerProcessor::new(self.user_channel_id, self.io_channel_id),
+            marker_processor: FrameMarkerProcessor::new(self.user_channel_id, self.io_channel_id, self.share_id),
             bitmap_stream_decoder: BitmapStreamDecoder::default(),
             pointer_cache: PointerCache::default(),
             use_system_pointer: true,
             mouse_pos_update: None,
             enable_server_pointer: self.enable_server_pointer,
             pointer_software_rendering: self.pointer_software_rendering,
+            bulk_decompressor: self.bulk_decompressor,
+            palette: Palette::system_default(),
             #[cfg(feature = "qoiz")]
             zdctx: zstd_safe::DCtx::default(),
         }
@@ -524,13 +707,15 @@ impl CompleteData {
 struct FrameMarkerProcessor {
     user_channel_id: u16,
     io_channel_id: u16,
+    share_id: u32,
 }
 
 impl FrameMarkerProcessor {
-    fn new(user_channel_id: u16, io_channel_id: u16) -> Self {
+    fn new(user_channel_id: u16, io_channel_id: u16, share_id: u32) -> Self {
         Self {
             user_channel_id,
             io_channel_id,
+            share_id,
         }
     }
 
@@ -538,16 +723,16 @@ impl FrameMarkerProcessor {
         match marker.frame_action {
             FrameAction::Begin => Ok(()),
             FrameAction::End => {
-                ironrdp_connector::legacy::encode_share_data(
+                ironrdp_pdu::rdp::headers::encode_share_data(
                     self.user_channel_id,
                     self.io_channel_id,
-                    0,
+                    self.share_id,
                     ShareDataPdu::FrameAcknowledge(FrameAcknowledgePdu {
                         frame_id: marker.frame_id.unwrap_or(0),
                     }),
                     output,
                 )
-                .map_err(crate::legacy::map_error)?;
+                .map_err(SessionError::encode)?;
 
                 Ok(())
             }

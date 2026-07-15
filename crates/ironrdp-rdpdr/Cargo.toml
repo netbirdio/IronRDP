@@ -1,9 +1,10 @@
 [package]
 name = "ironrdp-rdpdr"
-version = "0.3.0"
+version = "0.7.0"
 readme = "README.md"
 description = "RDPDR channel implementation."
 edition.workspace = true
+rust-version = "1.89"
 license.workspace = true
 homepage.workspace = true
 repository.workspace = true
@@ -16,12 +17,12 @@ doctest = false
 test = false
 
 [dependencies]
-ironrdp-core = { path = "../ironrdp-core", version = "0.1" } # public
-ironrdp-error = { path = "../ironrdp-error", version = "0.1" } # public
-ironrdp-pdu = { path = "../ironrdp-pdu", version = "0.5" } # public
-ironrdp-svc = { path = "../ironrdp-svc", version = "0.4" } # public
+ironrdp-core = { path = "../ironrdp-core", version = "0.2" } # public
+ironrdp-error = { path = "../ironrdp-error", version = "0.2" } # public
+ironrdp-pdu = { path = "../ironrdp-pdu", version = "0.9" } # public
+ironrdp-svc = { path = "../ironrdp-svc", version = "0.8" } # public
 tracing = { version = "0.1", features = ["log"] }
-bitflags = "2.9"
+bitflags = "2.11"
 
 [lints]
 workspace = true

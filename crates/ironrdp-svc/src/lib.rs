@@ -13,13 +13,13 @@ use std::borrow::Cow;
 
 use bitflags::bitflags;
 use ironrdp_core::{
-    assert_obj_safe, decode_cursor, encode_buf, AsAny, DecodeResult, Encode, EncodeResult, ReadCursor, WriteBuf,
-    WriteCursor,
+    AsAny, DecodeResult, Encode, EncodeResult, ReadCursor, WriteBuf, WriteCursor, assert_obj_safe, decode_cursor,
+    encode_buf,
 };
 use ironrdp_pdu::gcc::{ChannelDef, ChannelName, ChannelOptions};
 use ironrdp_pdu::rdp::vc::ChannelControlFlags;
 use ironrdp_pdu::x224::X224;
-use ironrdp_pdu::{decode_err, mcs, PduResult};
+use ironrdp_pdu::{PduResult, decode_err, mcs};
 
 // Re-export ironrdp_pdu crate for convenience
 #[rustfmt::skip] // Do not re-order this pub use.
@@ -97,6 +97,14 @@ impl SvcMessage {
     pub fn with_flags(mut self, flags: ChannelFlags) -> Self {
         self.flags |= flags;
         self
+    }
+
+    /// Encodes the inner PDU without SVC channel framing headers.
+    ///
+    /// Returns the raw PDU bytes for transports that handle their own framing
+    /// (e.g. RDPEMT tunnel data for UDP transport).
+    pub fn encode_unframed_pdu(&self) -> EncodeResult<Vec<u8>> {
+        ironrdp_core::encode_vec(self.pdu.as_ref())
     }
 }
 

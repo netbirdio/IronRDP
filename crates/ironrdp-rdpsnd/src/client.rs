@@ -1,9 +1,9 @@
 use std::borrow::Cow;
 use std::collections::HashSet;
 
-use ironrdp_core::{cast_length, impl_as_any, Decode as _, EncodeResult, ReadCursor};
+use ironrdp_core::{Decode as _, EncodeResult, ReadCursor, cast_length, impl_as_any};
 use ironrdp_pdu::gcc::ChannelName;
-use ironrdp_pdu::{decode_err, encode_err, pdu_other_err, PduResult};
+use ironrdp_pdu::{PduResult, decode_err, encode_err, pdu_other_err};
 use ironrdp_svc::{CompressionCondition, SvcClientProcessor, SvcMessage, SvcProcessor};
 use tracing::{debug, error};
 
@@ -80,7 +80,7 @@ impl Rdpsnd {
 
         server_format
             .formats
-            .get(format_no as usize)
+            .get(usize::from(format_no))
             .ok_or_else(|| pdu_other_err!("invalid format"))
     }
 
@@ -115,20 +115,18 @@ impl Rdpsnd {
             pitch: 0x00010000,
             dgram_port: 0,
         };
-        Ok(RdpsndSvcMessages::new(vec![pdu::ClientAudioOutputPdu::AudioFormat(
-            pdu,
-        )
-        .into()]))
+        Ok(RdpsndSvcMessages::new(vec![
+            pdu::ClientAudioOutputPdu::AudioFormat(pdu).into(),
+        ]))
     }
 
     pub fn quality_mode(&mut self) -> PduResult<RdpsndSvcMessages> {
         let pdu = pdu::QualityModePdu {
             quality_mode: pdu::QualityMode::High,
         };
-        Ok(RdpsndSvcMessages::new(vec![pdu::ClientAudioOutputPdu::QualityMode(
-            pdu,
-        )
-        .into()]))
+        Ok(RdpsndSvcMessages::new(vec![
+            pdu::ClientAudioOutputPdu::QualityMode(pdu).into(),
+        ]))
     }
 
     pub fn training_confirm(&mut self, pdu: &TrainingPdu) -> PduResult<RdpsndSvcMessages> {
@@ -145,10 +143,9 @@ impl Rdpsnd {
 
     pub fn wave_confirm(&mut self, timestamp: u16, block_no: u8) -> PduResult<RdpsndSvcMessages> {
         let pdu = pdu::WaveConfirmPdu { timestamp, block_no };
-        Ok(RdpsndSvcMessages::new(vec![pdu::ClientAudioOutputPdu::WaveConfirm(
-            pdu,
-        )
-        .into()]))
+        Ok(RdpsndSvcMessages::new(vec![
+            pdu::ClientAudioOutputPdu::WaveConfirm(pdu).into(),
+        ]))
     }
 }
 
@@ -196,7 +193,7 @@ impl SvcProcessor for Rdpsnd {
                 match pdu {
                     // TODO: handle WaveInfo for < v8
                     pdu::ServerAudioOutputPdu::Wave2(pdu) => {
-                        let format_no = pdu.format_no as usize;
+                        let format_no = usize::from(pdu.format_no);
                         let ts = pdu.audio_timestamp;
                         self.handler.wave(format_no, ts, pdu.data);
                         return Ok(self.wave_confirm(pdu.timestamp, pdu.block_no)?.into());
@@ -211,6 +208,17 @@ impl SvcProcessor for Rdpsnd {
                         self.handler.close();
                     }
                     pdu::ServerAudioOutputPdu::Training(pdu) => return Ok(self.training_confirm(&pdu)?.into()),
+                    pdu::ServerAudioOutputPdu::AudioFormat(af) => {
+                        self.handler.close();
+                        self.server_format = Some(af);
+                        self.state = RdpsndState::WaitingForTraining;
+                        let mut msgs: Vec<SvcMessage> = self.client_formats()?.into();
+                        if self.version()? >= pdu::Version::V6 {
+                            let mut m = self.quality_mode()?.into();
+                            msgs.append(&mut m);
+                        }
+                        return Ok(msgs);
+                    }
                     _ => {
                         error!("Invalid PDU");
                         self.state = RdpsndState::Stop;

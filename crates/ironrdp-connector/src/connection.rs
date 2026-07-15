@@ -3,35 +3,46 @@ use core::net::SocketAddr;
 use std::borrow::Cow;
 use std::sync::Arc;
 
-use ironrdp_core::{decode, encode_vec, Encode, WriteBuf};
+use ironrdp_core::{Encode, WriteBuf, decode, encode_vec};
 use ironrdp_pdu::x224::X224;
-use ironrdp_pdu::{gcc, mcs, nego, rdp, PduHint};
+use ironrdp_pdu::{PduHint, gcc, mcs, nego, rdp};
 use ironrdp_svc::{StaticChannelSet, StaticVirtualChannel, SvcClientProcessor};
 use tracing::{debug, error, info, warn};
 
 use crate::channel_connection::{ChannelConnectionSequence, ChannelConnectionState};
-use crate::connection_activation::{ConnectionActivationSequence, ConnectionActivationState};
+use crate::connection_activation::{
+    ConnectionActivationFactory, ConnectionActivationSequence, ConnectionActivationState,
+};
 use crate::license_exchange::{LicenseExchangeSequence, NoopLicenseCache};
 use crate::{
-    encode_x224_packet, general_err, reason_err, Config, ConnectorError, ConnectorErrorExt as _, ConnectorErrorKind,
-    ConnectorResult, DesktopSize, NegotiationFailure, Sequence, State, Written,
+    Config, ConnectorError, ConnectorErrorExt as _, ConnectorErrorKind, ConnectorResult, DesktopSize,
+    NegotiationFailure, Sequence, State, Written, encode_x224_packet, general_err, reason_err,
 };
 
 #[derive(Debug)]
-#[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
 pub struct ConnectionResult {
     pub io_channel_id: u16,
     pub user_channel_id: u16,
+    /// MCS channel ID of the message channel, when one was negotiated.
+    pub message_channel_id: Option<u16>,
+    pub share_id: u32,
     pub static_channels: StaticChannelSet,
     pub desktop_size: DesktopSize,
     pub enable_server_pointer: bool,
     pub pointer_software_rendering: bool,
-    pub connection_activation: ConnectionActivationSequence,
+    /// Factory for producing connection activation sequences.
+    ///
+    /// Used to drive the [Deactivation-Reactivation Sequence] when a Server Deactivate All PDU is
+    /// received: produce a fresh sequence, drive it to completion, then drop it.
+    ///
+    /// [Deactivation-Reactivation Sequence]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpbcgr/dfc234ce-481a-4674-9a5d-2a7bafb14432
+    pub activation_factory: ConnectionActivationFactory,
+    /// The bulk compression type that was negotiated, if any.
+    pub compression_type: Option<rdp::client_info::CompressionType>,
 }
 
 #[derive(Default, Debug)]
 #[non_exhaustive]
-#[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
 pub enum ClientConnectorState {
     #[default]
     Consumed,
@@ -119,13 +130,14 @@ impl State for ClientConnectorState {
 }
 
 #[derive(Debug)]
-#[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
 pub struct ClientConnector {
     pub config: Config,
     pub state: ClientConnectorState,
     /// The client address to be used in the Client Info PDU.
     pub client_addr: SocketAddr,
     pub static_channels: StaticChannelSet,
+    /// MCS message channel ID assigned by the server, once negotiated.
+    pub message_channel_id: Option<u16>,
 }
 
 impl ClientConnector {
@@ -135,6 +147,7 @@ impl ClientConnector {
             state: ClientConnectorState::ConnectionInitiationSendRequest,
             client_addr,
             static_channels: StaticChannelSet::new(),
+            message_channel_id: None,
         }
     }
 
@@ -154,10 +167,31 @@ impl ClientConnector {
         self.static_channels.insert(channel);
     }
 
+    pub fn get_static_channel_processor<T>(&mut self) -> Option<&T>
+    where
+        T: SvcClientProcessor + 'static,
+    {
+        self.static_channels
+            .get_by_type::<T>()
+            .and_then(|channel| channel.channel_processor_downcast_ref())
+    }
+
+    pub fn get_static_channel_processor_mut<T>(&mut self) -> Option<&mut T>
+    where
+        T: SvcClientProcessor + 'static,
+    {
+        self.static_channels
+            .get_by_type_mut::<T>()
+            .and_then(|channel| channel.channel_processor_downcast_mut())
+    }
+
     pub fn should_perform_security_upgrade(&self) -> bool {
         matches!(self.state, ClientConnectorState::EnhancedSecurityUpgrade { .. })
     }
 
+    /// # Panics
+    ///
+    /// Panics if state is not [ClientConnectorState::EnhancedSecurityUpgrade].
     pub fn mark_security_upgrade_as_done(&mut self) {
         assert!(self.should_perform_security_upgrade());
         self.step(&[], &mut WriteBuf::new()).expect("transition to next state");
@@ -168,12 +202,40 @@ impl ClientConnector {
         matches!(self.state, ClientConnectorState::Credssp { .. })
     }
 
+    /// # Panics
+    ///
+    /// Panics if state is not [ClientConnectorState::Credssp].
     pub fn mark_credssp_as_done(&mut self) {
         assert!(self.should_perform_credssp());
         let res = self.step(&[], &mut WriteBuf::new()).expect("transition to next state");
         debug_assert!(!self.should_perform_credssp());
         assert_eq!(res, Written::Nothing);
     }
+}
+
+fn advance_licensing_exchange(
+    mut license_exchange: LicenseExchangeSequence,
+    io_channel_id: u16,
+    user_channel_id: u16,
+    input: &[u8],
+    output: &mut WriteBuf,
+) -> ConnectorResult<(Written, ClientConnectorState)> {
+    let written = license_exchange.step(input, output)?;
+
+    let next_state = if license_exchange.state.is_terminal() {
+        ClientConnectorState::MultitransportBootstrapping {
+            io_channel_id,
+            user_channel_id,
+        }
+    } else {
+        ClientConnectorState::LicensingExchange {
+            io_channel_id,
+            user_channel_id,
+            license_exchange,
+        }
+    };
+
+    Ok((written, next_state))
 }
 
 impl Sequence for ClientConnector {
@@ -188,7 +250,20 @@ impl Sequence for ClientConnector {
             ClientConnectorState::BasicSettingsExchangeWaitResponse { .. } => Some(&ironrdp_pdu::X224_HINT),
             ClientConnectorState::ChannelConnection { channel_connection, .. } => channel_connection.next_pdu_hint(),
             ClientConnectorState::SecureSettingsExchange { .. } => None,
-            ClientConnectorState::ConnectTimeAutoDetection { .. } => None,
+            ClientConnectorState::ConnectTimeAutoDetection { .. } => {
+                // Wait for input only when a message channel was negotiated, so
+                // we can receive connect-time auto-detect requests there. With a
+                // message channel the server always sends a PDU next in this phase
+                // (a connect-time Auto-Detect Request on the message channel, or
+                // the first licensing PDU on the I/O channel), so waiting here
+                // cannot stall. Without one, this state reads nothing and
+                // transitions straight to licensing.
+                if self.message_channel_id.is_some() {
+                    Some(&ironrdp_pdu::X224_HINT)
+                } else {
+                    None
+                }
+            }
             ClientConnectorState::LicensingExchange { license_exchange, .. } => license_exchange.next_pdu_hint(),
             ClientConnectorState::MultitransportBootstrapping { .. } => None,
             ClientConnectorState::CapabilitiesExchange {
@@ -209,7 +284,7 @@ impl Sequence for ClientConnector {
         let (written, next_state) = match mem::take(&mut self.state) {
             // Invalid state
             ClientConnectorState::Consumed => {
-                return Err(general_err!("connector sequence state is consumed (this is a bug)",))
+                return Err(general_err!("connector sequence state is consumed (this is a bug)",));
             }
 
             //== Connection Initiation ==//
@@ -327,7 +402,8 @@ impl Sequence for ClientConnector {
                 let client_gcc_blocks =
                     create_gcc_blocks(&self.config, selected_protocol, self.static_channels.values())?;
 
-                let connect_initial = mcs::ConnectInitial::with_gcc_blocks(client_gcc_blocks);
+                let connect_initial =
+                    mcs::ConnectInitial::with_gcc_blocks(client_gcc_blocks).map_err(ConnectorError::decode)?;
 
                 debug!(message = ?connect_initial, "Send");
 
@@ -347,9 +423,9 @@ impl Sequence for ClientConnector {
 
                 debug!(message = ?connect_response, "Received");
 
-                let client_gcc_blocks = &connect_initial.conference_create_request.gcc_blocks;
+                let client_gcc_blocks = connect_initial.conference_create_request.gcc_blocks();
 
-                let server_gcc_blocks = connect_response.conference_create_response.gcc_blocks;
+                let server_gcc_blocks = connect_response.conference_create_response.into_gcc_blocks();
 
                 if client_gcc_blocks.security == gcc::ClientSecurityData::no_security()
                     && server_gcc_blocks.security != gcc::ServerSecurityData::no_security()
@@ -357,9 +433,10 @@ impl Sequence for ClientConnector {
                     return Err(general_err!("can't satisfy server security settings"));
                 }
 
-                if server_gcc_blocks.message_channel.is_some() {
-                    warn!("Unexpected ServerMessageChannelData GCC block (not supported)");
-                }
+                self.message_channel_id = server_gcc_blocks
+                    .message_channel
+                    .as_ref()
+                    .map(|data| data.mcs_message_channel_id);
 
                 if server_gcc_blocks.multi_transport_channel.is_some() {
                     warn!("Unexpected MultiTransportChannelData GCC block (not supported)");
@@ -393,7 +470,9 @@ impl Sequence for ClientConnector {
                         channel_connection: if skip_channel_join {
                             ChannelConnectionSequence::skip_channel_join()
                         } else {
-                            ChannelConnectionSequence::new(io_channel_id, static_channel_ids)
+                            let mut join_channel_ids = static_channel_ids;
+                            join_channel_ids.extend(self.message_channel_id);
+                            ChannelConnectionSequence::new(io_channel_id, join_channel_ids)
                         },
                     },
                 )
@@ -460,12 +539,59 @@ impl Sequence for ClientConnector {
             ClientConnectorState::ConnectTimeAutoDetection {
                 io_channel_id,
                 user_channel_id,
-            } => (
-                Written::Nothing,
-                ClientConnectorState::LicensingExchange {
-                    io_channel_id,
-                    user_channel_id,
-                    license_exchange: LicenseExchangeSequence::new(
+            } => {
+                // The server may run Optional Connect-Time Auto-Detection on the
+                // message channel before licensing ([MS-RDPBCGR] 1.3.8). When a
+                // message channel was negotiated we wait for a PDU here and demux
+                // by MCS channel: a PDU on the message channel is never a licensing
+                // PDU, so it must not be handed to the licensing sequence. An
+                // auto-detect request is answered and we keep listening; any other
+                // message-channel PDU is not ours to act on in this phase and is
+                // ignored. The first PDU that is not on the message channel (the
+                // licensing PDU on the I/O channel) ends the phase. Without a
+                // message channel nothing is read and we go straight to licensing,
+                // as before.
+                // Decode the inbound PDU once and demux on the MCS channel.
+                let message_channel_pdu = self.message_channel_id.and_then(|message_channel_id| {
+                    let mcs = decode::<X224<mcs::McsMessage<'_>>>(input).ok()?;
+                    match mcs.0 {
+                        mcs::McsMessage::SendDataIndication(data) if data.channel_id == message_channel_id => {
+                            Some((message_channel_id, data))
+                        }
+                        _ => None,
+                    }
+                });
+
+                if let Some((message_channel_id, data)) = message_channel_pdu {
+                    if let Ok(autodetect) = decode::<rdp::autodetect::AutoDetectReqPdu>(&data.user_data) {
+                        let written = respond_to_connect_time_autodetect(
+                            autodetect.request,
+                            message_channel_id,
+                            user_channel_id,
+                            output,
+                        )?;
+                        (
+                            written,
+                            ClientConnectorState::ConnectTimeAutoDetection {
+                                io_channel_id,
+                                user_channel_id,
+                            },
+                        )
+                    } else {
+                        // A message-channel PDU we do not handle in this phase (per the
+                        // canonical sequence multitransport bootstrap is Phase 8 and
+                        // heartbeat is post-connection, both after licensing). Ignore it
+                        // and keep listening rather than decoding it as a licensing PDU.
+                        (
+                            Written::Nothing,
+                            ClientConnectorState::ConnectTimeAutoDetection {
+                                io_channel_id,
+                                user_channel_id,
+                            },
+                        )
+                    }
+                } else {
+                    let license_exchange = LicenseExchangeSequence::new(
                         io_channel_id,
                         self.config.credentials.username().unwrap_or("").to_owned(),
                         self.config.domain.clone(),
@@ -474,9 +600,27 @@ impl Sequence for ClientConnector {
                             .license_cache
                             .clone()
                             .unwrap_or_else(|| Arc::new(NoopLicenseCache)),
-                    ),
-                },
-            ),
+                    );
+                    // If a PDU was read (message channel present) it is the first
+                    // licensing PDU; advance the licensing sequence with it now,
+                    // through the same helper the LicensingExchange state uses, so
+                    // the terminal-state transition lives in one place. Otherwise
+                    // nothing was read and the licensing sequence runs from its
+                    // first step when the next PDU arrives.
+                    if self.message_channel_id.is_some() {
+                        advance_licensing_exchange(license_exchange, io_channel_id, user_channel_id, input, output)?
+                    } else {
+                        (
+                            Written::Nothing,
+                            ClientConnectorState::LicensingExchange {
+                                io_channel_id,
+                                user_channel_id,
+                                license_exchange,
+                            },
+                        )
+                    }
+                }
+            }
 
             //== Licensing ==//
             // Server is sending information regarding licensing.
@@ -484,26 +628,11 @@ impl Sequence for ClientConnector {
             ClientConnectorState::LicensingExchange {
                 io_channel_id,
                 user_channel_id,
-                mut license_exchange,
+                license_exchange,
             } => {
                 debug!("Licensing Exchange");
 
-                let written = license_exchange.step(input, output)?;
-
-                let next_state = if license_exchange.state.is_terminal() {
-                    ClientConnectorState::MultitransportBootstrapping {
-                        io_channel_id,
-                        user_channel_id,
-                    }
-                } else {
-                    ClientConnectorState::LicensingExchange {
-                        io_channel_id,
-                        user_channel_id,
-                        license_exchange,
-                    }
-                };
-
-                (written, next_state)
+                advance_licensing_exchange(license_exchange, io_channel_id, user_channel_id, input, output)?
             }
 
             //== Optional Multitransport Bootstrapping ==//
@@ -528,10 +657,18 @@ impl Sequence for ClientConnector {
                 mut connection_activation,
             } => {
                 let written = connection_activation.step(input, output)?;
-                match connection_activation.state {
+                match connection_activation.connection_activation_state() {
                     ConnectionActivationState::ConnectionFinalization { .. } => (
                         written,
                         ClientConnectorState::ConnectionFinalization { connection_activation },
+                    ),
+                    // The inner sequence stays in CapabilitiesExchange when it receives a
+                    // Server Deactivate All PDU before the Server Demand Active PDU (sent
+                    // by e.g. Windows Server and gnome-remote-desktop); mirror it here and
+                    // wait for the next input.
+                    ConnectionActivationState::CapabilitiesExchange => (
+                        written,
+                        ClientConnectorState::CapabilitiesExchange { connection_activation },
                     ),
                     _ => return Err(general_err!("invalid state (this is a bug)")),
                 }
@@ -545,25 +682,31 @@ impl Sequence for ClientConnector {
             } => {
                 let written = connection_activation.step(input, output)?;
 
-                let next_state = if !connection_activation.state.is_terminal() {
+                let next_state = if !connection_activation.connection_activation_state().is_terminal() {
                     ClientConnectorState::ConnectionFinalization { connection_activation }
                 } else {
-                    match connection_activation.state {
+                    match connection_activation.connection_activation_state() {
                         ConnectionActivationState::Finalized {
-                            io_channel_id,
-                            user_channel_id,
                             desktop_size,
+                            share_id,
                             enable_server_pointer,
                             pointer_software_rendering,
                         } => ClientConnectorState::Connected {
                             result: ConnectionResult {
-                                io_channel_id,
-                                user_channel_id,
+                                io_channel_id: connection_activation.io_channel_id(),
+                                user_channel_id: connection_activation.user_channel_id(),
+                                message_channel_id: self.message_channel_id,
+                                share_id,
                                 static_channels: mem::take(&mut self.static_channels),
                                 desktop_size,
                                 enable_server_pointer,
                                 pointer_software_rendering,
-                                connection_activation,
+                                activation_factory: ConnectionActivationFactory::new(
+                                    self.config.clone(),
+                                    connection_activation.io_channel_id(),
+                                    connection_activation.user_channel_id(),
+                                ),
+                                compression_type: self.config.compression_type,
                             },
                         },
                         _ => return Err(general_err!("invalid state (this is a bug)")),
@@ -603,6 +746,32 @@ pub fn encode_send_data_request<T: Encode>(
     Ok(written)
 }
 
+fn respond_to_connect_time_autodetect(
+    request: rdp::autodetect::AutoDetectRequest,
+    message_channel_id: u16,
+    user_channel_id: u16,
+    output: &mut WriteBuf,
+) -> ConnectorResult<Written> {
+    use ironrdp_pdu::rdp::autodetect::{AutoDetectRequest, AutoDetectResponse, AutoDetectRspPdu};
+
+    match request {
+        AutoDetectRequest::RttRequest { sequence_number, .. } => {
+            let response = AutoDetectRspPdu::new(AutoDetectResponse::RttResponse { sequence_number });
+            let written = encode_send_data_request(user_channel_id, message_channel_id, &response, output)?;
+            Written::from_size(written)
+        }
+        // Only RTT is answered at connect time. A connect-time Bandwidth Measure
+        // Stop ([MS-RDPBCGR] 2.2.14.1.4) is defined to warrant a Bandwidth Measure
+        // Results reply, and the Network Characteristics Result is informational.
+        // We deliberately send neither: connect-time auto-detect is informational
+        // and the server proceeds to licensing whether or not it receives them, so
+        // skipping them does not stall the sequence. Full connect-time bandwidth
+        // measurement (replying to Bandwidth Measure Stop with Bandwidth Measure
+        // Results) is left for a follow-up.
+        _ => Ok(Written::Nothing),
+    }
+}
+
 #[expect(single_use_lifetimes)] // anonymous lifetimes in `impl Trait` are unstable
 fn create_gcc_blocks<'a>(
     config: &Config,
@@ -617,18 +786,27 @@ fn create_gcc_blocks<'a>(
 
     let max_color_depth = config.bitmap.as_ref().map(|bitmap| bitmap.color_depth).unwrap_or(32);
 
-    let supported_color_depths = match max_color_depth {
-        15 => SupportedColorDepths::BPP15,
-        16 => SupportedColorDepths::BPP16,
-        24 => SupportedColorDepths::BPP24,
-        32 => SupportedColorDepths::BPP32 | SupportedColorDepths::BPP16,
+    // Derive the preferred depth indicator. 32bpp has no highColorDepth value; it is
+    // expressed via WANT_32_BPP_SESSION in earlyCapabilityFlags instead.
+    let high_color_depth = match max_color_depth {
+        15 => HighColorDepth::Rgb555Bpp16,
+        16 => HighColorDepth::Rgb565Bpp16,
+        24 | 32 => HighColorDepth::Bpp24,
         _ => {
             return Err(reason_err!(
                 "create gcc blocks",
                 "unsupported color depth: {max_color_depth}"
-            ))
+            ));
         }
     };
+
+    // Advertise all colour depth capabilities unconditionally. The preferred depth is
+    // expressed via highColorDepth and WANT_32_BPP_SESSION, not by restricting this
+    // bitmask. This lets servers negotiate down without resetting the connection.
+    let supported_color_depths = SupportedColorDepths::BPP32
+        | SupportedColorDepths::BPP24
+        | SupportedColorDepths::BPP16
+        | SupportedColorDepths::BPP15;
 
     let channels = static_channels
         .map(ironrdp_svc::make_channel_definition)
@@ -652,12 +830,13 @@ fn create_gcc_blocks<'a>(
                 post_beta2_color_depth: Some(ColorDepth::Bpp8), // ignored because we set high_color_depth
                 client_product_id: Some(1),
                 serial_number: Some(0),
-                high_color_depth: Some(HighColorDepth::Bpp24),
+                high_color_depth: Some(high_color_depth),
                 supported_color_depths: Some(supported_color_depths),
                 early_capability_flags: {
                     let mut early_capability_flags = ClientEarlyCapabilityFlags::VALID_CONNECTION_TYPE
                         | ClientEarlyCapabilityFlags::SUPPORT_ERR_INFO_PDU
                         | ClientEarlyCapabilityFlags::STRONG_ASYMMETRIC_KEYS
+                        | ClientEarlyCapabilityFlags::SUPPORT_NET_CHAR_AUTODETECT
                         | ClientEarlyCapabilityFlags::SUPPORT_SKIP_CHANNELJOIN;
 
                     // TODO(#136): support for ClientEarlyCapabilityFlags::SUPPORT_STATUS_INFO_PDU
@@ -674,9 +853,9 @@ fn create_gcc_blocks<'a>(
                 desktop_physical_width: Some(0),  // 0 per FreeRDP
                 desktop_physical_height: Some(0), // 0 per FreeRDP
                 desktop_orientation: if config.desktop_size.width > config.desktop_size.height {
-                    Some(MonitorOrientation::Landscape as u16)
+                    Some(MonitorOrientation::Landscape.as_u16())
                 } else {
-                    Some(MonitorOrientation::Portrait as u16)
+                    Some(MonitorOrientation::Portrait.as_u16())
                 },
                 desktop_scale_factor: Some(config.desktop_scale_factor),
                 device_scale_factor: if config.desktop_scale_factor >= 100 && config.desktop_scale_factor <= 500 {
@@ -698,21 +877,24 @@ fn create_gcc_blocks<'a>(
         // TODO(#139): support for Some(ClientClusterData { flags: RedirectionFlags::REDIRECTION_SUPPORTED, redirection_version: RedirectionVersion::V4, redirected_session_id: 0, }),
         cluster: None,
         monitor: None,
-        // TODO(#140): support for Client Message Channel Data (https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpbcgr/f50e791c-de03-4b25-b17e-e914c9020bc3)
-        message_channel: None,
-        // TODO(#140): support for Some(MultiTransportChannelData { flags: MultiTransportFlags::empty(), })
-        multi_transport_channel: None,
+        // Request the MCS message channel, which carries network auto-detect
+        // ([MS-RDPBCGR] 2.2.14) and the multitransport / heartbeat PDUs. The
+        // server assigns its ID in Server Message Channel Data.
+        message_channel: Some(gcc::ClientMessageChannelData),
+        multi_transport_channel: config
+            .multitransport_flags
+            .map(|flags| gcc::MultiTransportChannelData { flags }),
         monitor_extended: None,
     })
 }
 
 fn create_client_info_pdu(config: &Config, client_addr: &SocketAddr) -> rdp::ClientInfoPdu {
+    use ironrdp_pdu::rdp::ClientInfoPdu;
     use ironrdp_pdu::rdp::client_info::{
         AddressFamily, ClientInfo, ClientInfoFlags, CompressionType, Credentials, ExtendedClientInfo,
         ExtendedClientOptionalInfo,
     };
     use ironrdp_pdu::rdp::headers::{BasicSecurityHeader, BasicSecurityHeaderFlags};
-    use ironrdp_pdu::rdp::ClientInfoPdu;
 
     let security_header = BasicSecurityHeader {
         flags: BasicSecurityHeaderFlags::INFO_PKT,
@@ -741,6 +923,15 @@ fn create_client_info_pdu(config: &Config, client_addr: &SocketAddr) -> rdp::Cli
         flags |= ClientInfoFlags::NO_AUDIO_PLAYBACK;
     }
 
+    // Advertise bulk compression support if configured
+    let compression_type = if let Some(ct) = config.compression_type {
+        flags |= ClientInfoFlags::COMPRESSION;
+        info!(compression_type = ?ct, "Advertising bulk compression in Client Info PDU");
+        ct
+    } else {
+        CompressionType::K8 // ignored if ClientInfoFlags::COMPRESSION is not set
+    };
+
     let client_info = ClientInfo {
         credentials: Credentials {
             username: config.credentials.username().unwrap_or("").to_owned(),
@@ -749,9 +940,9 @@ fn create_client_info_pdu(config: &Config, client_addr: &SocketAddr) -> rdp::Cli
         },
         code_page: 0, // ignored if the keyboardLayout field of the Client Core Data is set to zero
         flags,
-        compression_type: CompressionType::K8, // ignored if ClientInfoFlags::COMPRESSION is not set
-        alternate_shell: String::new(),
-        work_dir: String::new(),
+        compression_type,
+        alternate_shell: config.alternate_shell.clone(),
+        work_dir: config.work_dir.clone(),
         extra_info: ExtendedClientInfo {
             address_family: match client_addr {
                 SocketAddr::V4(_) => AddressFamily::INET,

@@ -1,13 +1,12 @@
 use std::borrow::Cow;
-use std::{io, str};
+use std::str;
 
 use bitflags::bitflags;
 use ironrdp_core::{
-    cast_length, ensure_fixed_part_size, ensure_size, invalid_field_err, read_padding, write_padding, Decode,
-    DecodeResult, Encode, EncodeResult, ReadCursor, WriteCursor,
+    Decode, DecodeResult, Encode, EncodeResult, ReadCursor, WriteCursor, cast_length, ensure_fixed_part_size,
+    ensure_size, invalid_field_err, read_padding, write_padding,
 };
 use num_integer::Integer as _;
-use thiserror::Error;
 
 const CHANNELS_MAX: usize = 31;
 
@@ -25,7 +24,24 @@ const SERVER_CHANNEL_SIZE: usize = 2;
 /// is using all the code values from 0 to 255, as such any u8 value is a valid ANSI character.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct ChannelName {
+    /// INVARIANT: A null-terminated 8-byte array.
+    /// INVARIANT: Contains at most seven ANSI characters.
     inner: Cow<'static, [u8; Self::SIZE]>,
+}
+
+#[cfg(feature = "arbitrary")]
+impl<'a> arbitrary::Arbitrary<'a> for ChannelName {
+    fn arbitrary(u: &mut arbitrary::Unstructured<'a>) -> arbitrary::Result<Self> {
+        // Generate up to seven ANSI characters then enforce the null terminator,
+        // preserving both INVARIANTs on the inner array.
+        let len = u.int_in_range::<usize>(0..=Self::SIZE - 1)?;
+        let mut bytes = [0u8; Self::SIZE];
+        let payload = u.bytes(len)?;
+        bytes[..len].copy_from_slice(payload);
+        Ok(Self {
+            inner: Cow::Owned(bytes),
+        })
+    }
 }
 
 impl ChannelName {
@@ -79,14 +95,16 @@ impl ChannelName {
         self.inner.as_ref()
     }
 
-    /// Get a &str if this channel name is a valid ASCII string.
     pub fn as_str(&self) -> Option<&str> {
         if self.inner.iter().all(u8::is_ascii) {
+            #[expect(clippy::missing_panics_doc, reason = "never panics per invariant on self.inner")]
             let terminator_idx = self
                 .inner
                 .iter()
                 .position(|c| *c == 0)
                 .expect("null-terminated ASCII string");
+
+            #[expect(clippy::missing_panics_doc, reason = "never panics per invariant on self.inner")]
             Some(str::from_utf8(&self.inner[..terminator_idx]).expect("ASCII characters"))
         } else {
             None
@@ -95,6 +113,7 @@ impl ChannelName {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
 pub struct ClientNetworkData {
     pub channels: Vec<ChannelDef>,
 }
@@ -147,6 +166,7 @@ impl<'de> Decode<'de> for ClientNetworkData {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
 pub struct ServerNetworkData {
     pub channel_ids: Vec<u16>,
     pub io_channel: u16,
@@ -224,6 +244,7 @@ impl<'de> Decode<'de> for ServerNetworkData {
 
 /// Channel Definition Structure (CHANNEL_DEF)
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
 pub struct ChannelDef {
     pub name: ChannelName,
     pub options: ChannelOptions,
@@ -270,6 +291,7 @@ impl<'de> Decode<'de> for ChannelDef {
 
 bitflags! {
     #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+    #[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
     pub struct ChannelOptions: u32 {
         const INITIALIZED = 0x8000_0000;
         const ENCRYPT_RDP = 0x4000_0000;
@@ -283,16 +305,4 @@ bitflags! {
         const SHOW_PROTOCOL = 0x0020_0000;
         const REMOTE_CONTROL_PERSISTENT = 0x0010_0000;
     }
-}
-
-#[derive(Debug, Error)]
-pub enum NetworkDataError {
-    #[error("IO error")]
-    IOError(#[from] io::Error),
-    #[error("UTF-8 error")]
-    Utf8Error(#[from] str::Utf8Error),
-    #[error("invalid channel options field")]
-    InvalidChannelOptions,
-    #[error("invalid channel count field")]
-    InvalidChannelCount,
 }

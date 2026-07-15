@@ -1,6 +1,6 @@
 use ironrdp_core::{
-    cast_length, ensure_fixed_part_size, ensure_size, invalid_field_err, read_padding, write_padding, Decode,
-    DecodeResult, Encode, EncodeResult, ReadCursor, WriteCursor,
+    Decode, DecodeResult, Encode, EncodeResult, ReadCursor, WriteCursor, cast_length, ensure_fixed_part_size,
+    ensure_size, invalid_field_err, read_padding, write_padding,
 };
 
 use super::{BlobHeader, BlobType, KEY_EXCHANGE_ALGORITHM_RSA};
@@ -19,6 +19,7 @@ const MAX_CERTIFICATE_AMOUNT: usize = 200;
 const MAX_CERTIFICATE_LEN: usize = 4096;
 
 #[derive(Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
 pub enum CertificateType {
     Proprietary(ProprietaryCertificate),
     X509(X509CertificateChain),
@@ -28,6 +29,7 @@ pub enum CertificateType {
 ///
 /// [2.2.1.4.2]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpele/bf2cc9cc-2b01-442e-a288-6ddfa3b80d59
 #[derive(Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
 pub struct X509CertificateChain {
     pub certificate_array: Vec<Vec<u8>>,
 }
@@ -76,20 +78,20 @@ impl<'de> Decode<'de> for X509CertificateChain {
             return Err(invalid_field_err!("certArrayLen", "invalid x509 certificate amount"));
         }
 
-        let certificate_array: Vec<_> = (0..certificate_count)
-            .map(|_| {
-                ensure_size!(in: src, size: 4);
-                let certificate_len = cast_length!("certLen", src.read_u32())?;
-                if certificate_len > MAX_CERTIFICATE_LEN {
-                    return Err(invalid_field_err!("certLen", "invalid x509 certificate length"));
-                }
+        let certificate_array: Vec<_> = core::iter::repeat_with(|| {
+            ensure_size!(in: src, size: 4);
+            let certificate_len = cast_length!("certLen", src.read_u32())?;
+            if certificate_len > MAX_CERTIFICATE_LEN {
+                return Err(invalid_field_err!("certLen", "invalid x509 certificate length"));
+            }
 
-                ensure_size!(in: src, size: certificate_len);
-                let certificate = src.read_slice(certificate_len).into();
+            ensure_size!(in: src, size: certificate_len);
+            let certificate = src.read_slice(certificate_len).into();
 
-                Ok(certificate)
-            })
-            .collect::<Result<_, _>>()?;
+            Ok(certificate)
+        })
+        .take(certificate_count)
+        .collect::<Result<_, _>>()?;
 
         let padding = 8 + 4 * certificate_count; // MSDN: A byte array of the length 8 + 4*NumCertBlobs
         ensure_size!(in: src, size: padding);
@@ -103,6 +105,7 @@ impl<'de> Decode<'de> for X509CertificateChain {
 ///
 /// [2.2.1.4.3.1.1]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpbcgr/a37d449a-73ac-4f00-9b9d-56cefc954634
 #[derive(Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
 pub struct ProprietaryCertificate {
     pub public_key: RsaPublicKey,
     pub signature: Vec<u8>,
@@ -171,6 +174,7 @@ impl<'de> Decode<'de> for ProprietaryCertificate {
 }
 
 #[derive(PartialEq, Eq, Debug, Clone)]
+#[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
 pub struct RsaPublicKey {
     pub public_exponent: u32,
     pub modulus: Vec<u8>,

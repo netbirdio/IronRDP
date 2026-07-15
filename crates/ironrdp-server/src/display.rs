@@ -25,10 +25,12 @@ pub enum DisplayUpdate {
     RGBAPointer(RGBAPointer),
     HidePointer,
     DefaultPointer,
+    CachedPointer(u16),
 }
 
 #[derive(Clone)]
 pub struct RGBAPointer {
+    pub cache_index: u16,
     pub width: u16,
     pub height: u16,
     pub hot_x: u16,
@@ -50,6 +52,7 @@ impl core::fmt::Debug for RGBAPointer {
 
 #[derive(Debug, Clone)]
 pub struct ColorPointer {
+    pub cache_index: u16,
     pub width: u16,
     pub height: u16,
     pub hot_x: u16,
@@ -243,7 +246,7 @@ pub trait RdpServerDisplayUpdates {
     /// This method MUST be cancellation safe because it is used in a
     /// `tokio::select!` statement. If some other branch completes first, it
     /// MUST be guaranteed that no data is lost.
-    async fn next_update(&mut self) -> Option<DisplayUpdate>;
+    async fn next_update(&mut self) -> Result<Option<DisplayUpdate>>;
 }
 
 /// Display for an RDP server
@@ -260,8 +263,8 @@ pub trait RdpServerDisplayUpdates {
 ///
 /// #[async_trait::async_trait]
 /// impl RdpServerDisplayUpdates for DisplayUpdates {
-///     async fn next_update(&mut self) -> Option<DisplayUpdate> {
-///         self.receiver.recv().await
+///     async fn next_update(&mut self) -> anyhow::Result<Option<DisplayUpdate>> {
+///         Ok(self.receiver.recv().await)
 ///     }
 /// }
 ///
@@ -284,9 +287,15 @@ pub trait RdpServerDisplayUpdates {
 #[async_trait::async_trait]
 pub trait RdpServerDisplay: Send {
     /// This method should return the current size of the display.
-    /// Currently, there is no way for the client to negotiate resolution,
-    /// so the size returned by this method will be enforced.
     async fn size(&mut self) -> DesktopSize;
+
+    /// Request an initial size for the display.
+    ///
+    /// This method should return the negotiated display size.
+    async fn request_initial_size(&mut self, client_size: DesktopSize) -> DesktopSize {
+        debug!(?client_size, "Requesting initial size");
+        self.size().await
+    }
 
     /// Return a display updates receiver
     async fn updates(&mut self) -> Result<Box<dyn RdpServerDisplayUpdates>>;
